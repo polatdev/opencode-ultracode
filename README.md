@@ -132,11 +132,21 @@ decide in `/workflows`:
   optional note from you are appended as a follow-up message, so the agent
   continues from where it was instead of starting over (a research agent that
   made 100 tool calls keeps all of it).
+- `S` **restarts it from scratch**: its session is dropped, a fresh one is
+  opened and the full task is sent again (plus an optional note). Use it when
+  the agent has painted itself into a corner and continuing would not help.
 - `X` **skips it**: the script gets `null`, as before.
 
-You can also act on a healthy agent: `P` pauses just that agent (its session
-is kept) and resumes it, `X` stops it, and `R` on a running agent interrupts it
-and continues it with your note when it is heading the wrong way.
+You can also act on a healthy agent: `t` sends it a message in its own session
+(a running agent is interrupted and continues with your text), `P` pauses just
+that agent (its session is kept) and resumes it, `S` restarts it from scratch,
+`X` stops it, and `R` on a running agent interrupts it and continues it with
+your note when it is heading the wrong way.
+
+`X` is final for the script: it receives `null` right away and moves on, so a
+stopped agent cannot be restarted while the run is live. To redo it, press `S`
+(or `R`) on it after the run ends — the run resumes, that agent runs again, and
+the script re-executes with its new result.
 
 The run-level `p` works the same way for the whole run: every running agent is
 interrupted (no more tokens are spent), its session is kept, and queued agents
@@ -154,7 +164,8 @@ completed agent is journaled, so resuming replays those results; agents that
 were still running, paused or failed continue **in their own sessions** rather
 than from scratch. `R` on a failed agent of a stopped or even completed run
 resumes the run and continues that agent with your note; agents whose input
-changes as a result re-run, the rest replay.
+changes as a result re-run, the rest replay. `S` on any agent of such a run,
+even a completed one, redoes it from scratch in a fresh session the same way.
 
 ### The `workflow` tool
 
@@ -167,6 +178,7 @@ changes as a result re-run, the rest replay.
 | `resumeRunId` | Resume a stopped run, or one whose engine died, by its run id       |
 | `retryAgentId`| With `resumeRunId`: one failed agent (e.g. `ag-002`) to continue in its session; also works on a completed run |
 | `retryNote`   | With `retryAgentId`: a note for that agent about what to fix       |
+| `retryFresh`  | With `retryAgentId`: start the agent over in a fresh session (full task again) instead of continuing; also allowed on a completed agent |
 
 ### Writing a script
 
@@ -232,8 +244,8 @@ Concurrency is capped at roughly `min(16, cpus - 2)` agents at a time and
 | Screen       | Keys                                                                                                                                              |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
 | Run list     | `↑↓` select · `⏎` open · `r` result · `x` stop · `p` pause / resume · `s` save script · `d` delete · `esc` back                                    |
-| Run view     | `↑↓` phase or agent · `←→` switch pane · `⏎` open · `r` result · `x` stop · `p` pause / resume · `s` save · `!` answer a pending permission · on the selected agent: `R` retry · `P` pause / resume · `X` stop / skip |
-| Agent detail | `↑↓` scroll · `←→` previous / next agent · `e` show tool and thinking previews · `p` expand prompt · `⏎` answer a permission or question · `R` retry / steer · `P` pause / resume · `X` stop / skip |
+| Run view     | `↑↓` phase or agent · `←→` switch pane · `⏎` open · `r` result · `x` stop · `p` pause / resume · `s` save · `!` answer a pending permission · on the selected agent: `t` message · `R` retry · `S` restart fresh · `P` pause / resume · `X` stop / skip |
+| Agent detail | `↑↓` scroll · `←→` previous / next agent · `e` show tool and thinking previews · `p` expand prompt · `⏎` answer a permission or question · `t` message · `R` retry / steer · `S` restart fresh · `P` pause / resume · `X` stop / skip |
 | Result view  | `↑↓` scroll · `g` top                                                                                                                             |
 
 The agent detail shows a **Live** feed while the agent runs (text, thinking

@@ -30,9 +30,9 @@ For script format (meta block, primitives, patterns), load the \`workflow-author
 
 const TOOL_DESCRIPTION = `Run a multi-agent workflow: parallel sub-agents over phases with structured outputs, for tasks too large for one pass.
 Args: one of \`script\` (inline JS workflow, must start with \`export const meta = { name, description, phases? }\`), \`scriptPath\` (file), or \`name\` (saved workflow in .opencode/workflows/). Optional \`args\` passed to the script.
-The run starts in the background after the user approves the plan; a result turn is delivered when it finishes. The user can watch progress in /workflows (phases, per-agent model/tokens/time, stop/pause, and per-agent retry/pause/stop).
-A failed agent does not hand null to the script right away: the script waits while the user retries it in the same session (R, with a note) or skips it (X).
-\`resumeRunId\`: restart a run that was stopped or whose engine died (opencode exited while it ran). Completed agents replay from the journal; unfinished agents continue in their own sessions. With \`retryAgentId\` (+ \`retryNote\`) one failed agent of a stopped OR completed run is retried in its session and the script re-executes with its new result. The user can also do this with \`p\` / \`R\` in /workflows.
+The run starts in the background after the user approves the plan; a result turn is delivered when it finishes. The user can watch progress in /workflows (phases, per-agent model/tokens/time, stop/pause, and per-agent retry/restart/pause/stop).
+A failed agent does not hand null to the script right away: the script waits while the user retries it in the same session (R, with a note), starts it over in a fresh session (S) or skips it (X).
+\`resumeRunId\`: restart a run that was stopped or whose engine died (opencode exited while it ran). Completed agents replay from the journal; unfinished agents continue in their own sessions. With \`retryAgentId\` (+ \`retryNote\`) one failed agent of a stopped OR completed run is retried in its session and the script re-executes with its new result; with \`retryFresh: true\` that agent (even a completed one) starts over in a fresh session instead. The user can also do this with \`p\` / \`R\` / \`S\` in /workflows.
 Use for: audits, multi-file migrations, code review across many files, research sweeps, anything parallelizable or needing independent verification.
 Authoring guide: the workflow-authoring skill (bundled with this plugin; load it first) documents agent()/parallel()/pipeline()/phase()/log(), schema-validated structured output, and quality patterns.`
 
@@ -186,16 +186,18 @@ export default async (input: PluginInput): Promise<Hooks> => {
    */
   const resumeRun = async (
     runId: string,
-    opts: { runsRoot: string; notifySessionID?: string; retryNotes?: Record<string, string> },
+    opts: { runsRoot: string; notifySessionID?: string; retryNotes?: Record<string, string>; restartAgents?: string[] },
   ): Promise<{ ok: true; name: string; replayable: number; continuable: number } | { ok: false; reason: string }> => {
     if (active.has(runId)) return { ok: false, reason: "run is already live in this opencode" }
     const prior = loadPriorRun(opts.runsRoot, runId)
     if (!prior) return { ok: false, reason: "no state.json/script.js for that run" }
-    const retrying = Object.keys(opts.retryNotes ?? {})
+    const restarting = new Set(opts.restartAgents ?? [])
+    const retrying = [...new Set([...Object.keys(opts.retryNotes ?? {}), ...restarting])]
     for (const id of retrying) {
       const a = prior.state.agents[id]
       if (!a) return { ok: false, reason: `no agent ${id} in that run` }
-      if (a.status === "completed") return { ok: false, reason: `${a.label} completed; only failed, cancelled or paused agents can be retried` }
+      // a fresh start (S) may redo even a completed agent; a retry continues only unfinished ones
+      if (a.status === "completed" && !restarting.has(id)) return { ok: false, reason: `${a.label} completed; only failed, cancelled or paused agents can be retried — restart it (S) to redo it from scratch` }
     }
     // a completed run is only re-executed when the user retries one of its
     // agents: the retried agent continues, agents whose input changes re-run,
@@ -224,7 +226,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
     const continuable = [...prior.continuable.values()].reduce((n, l) => n + l.length, 0)
     log("info", `resuming workflow run ${runId} (${prior.replayable} agents replay, ${continuable} continue their session)`)
     engine
-      .run({ resume: prior, retryNotes: opts.retryNotes })
+      .run({ resume: prior, retryNotes: opts.retryNotes, restartAgents: opts.restartAgents })
       .then((res) => {
         active.delete(runId)
         for (const [sid, rid] of childSessionRun) if (rid === runId) childSessionRun.delete(sid)
@@ -265,11 +267,12 @@ export default async (input: PluginInput): Promise<Hooks> => {
         rmSync(cp, { force: true })
       } catch {}
       const agentId = typeof ctl?.agentId === "string" && ctl.agentId ? ctl.agentId : undefined
-      const wantRetry = agentId && (ctl?.action === "retry" || ctl?.action === "resume")
+      const wantRestart = agentId && ctl?.action === "restart"
+      const wantRetry = agentId && (ctl?.action === "retry" || ctl?.action === "resume" || wantRestart)
       const wantResume = !agentId && (ctl?.action === "resume" || ctl?.resume === true)
       if (!wantRetry && !wantResume) continue
       const note = typeof ctl?.note === "string" ? ctl.note.trim() : ""
-      resumeRun(runId, { runsRoot: root, retryNotes: wantRetry ? { [agentId]: note } : undefined })
+      resumeRun(runId, { runsRoot: root, retryNotes: wantRetry ? { [agentId]: note } : undefined, restartAgents: wantRestart ? [agentId] : undefined })
         .then((r) => {
           if (!r.ok) log("warn", `cannot resume ${runId}: ${r.reason}`)
         })
@@ -288,6 +291,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
       resumeRunId: tool.schema.string().optional().describe("Resume a stopped run (its engine died) by runId: completed agents replay, unfinished agents continue in their own sessions"),
       retryAgentId: tool.schema.string().optional().describe("With resumeRunId: the id (e.g. ag-002) of a failed/cancelled agent to retry; it continues in its own session with retryNote appended. Also works on a completed run."),
       retryNote: tool.schema.string().optional().describe("With retryAgentId: a note for the agent about what to fix or do differently"),
+      retryFresh: tool.schema.boolean().optional().describe("With retryAgentId: start that agent over in a fresh session (the full task again, plus retryNote) instead of continuing its old session; also allowed on a completed agent"),
     },
     execute: async (args, ctx) => {
       if (args.resumeRunId) {
@@ -295,11 +299,12 @@ export default async (input: PluginInput): Promise<Hooks> => {
           runsRoot: runsRoot(projectRootOf(input.worktree, ctx.directory)),
           notifySessionID: ctx.sessionID,
           retryNotes: args.retryAgentId ? { [args.retryAgentId]: args.retryNote ?? "" } : undefined,
+          restartAgents: args.retryAgentId && args.retryFresh ? [args.retryAgentId] : undefined,
         })
         if (!r.ok) return { title: "workflow: cannot resume", output: `Run ${args.resumeRunId} cannot be resumed: ${r.reason}` }
         return {
           title: `workflow: ${r.name} resumed`,
-          output: `Workflow "${r.name}" resumed (runId ${args.resumeRunId}); ${r.replayable} completed agent(s) replay from the journal, ${r.continuable} unfinished agent(s) continue in their own session${args.retryAgentId ? ` (${args.retryAgentId} with your note)` : ""}. A result turn will arrive automatically when it finishes — do not poll.`,
+          output: `Workflow "${r.name}" resumed (runId ${args.resumeRunId}); ${r.replayable} completed agent(s) replay from the journal, ${r.continuable} unfinished agent(s) continue in their own session${args.retryAgentId ? (args.retryFresh ? ` (${args.retryAgentId} starts over in a fresh session)` : ` (${args.retryAgentId} with your note)`) : ""}. A result turn will arrive automatically when it finishes — do not poll.`,
           metadata: { runId: args.resumeRunId },
         }
       }

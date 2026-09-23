@@ -593,6 +593,207 @@ return { slow, fast }
     console.log("  ok: pause kept the session, resume continued it, run completed")
   }
 
+  // ---- test 7b: S restarts one running agent in a fresh session -------------------
+  console.log("test 7b: S drops the running agent's session and sends the full task again in a new one")
+  {
+    const S7 = `
+export const meta = { name: "t7b", description: "restart one agent", phases: [{ title: "A" }] }
+phase("A")
+const [slow, fast] = await parallel([() => agent("slow task", { label: "slow" }), () => agent("fast task", { label: "fast" })])
+return { slow, fast }
+`
+    let seq = 0
+    const prompts: Array<{ session: string; text: string }> = []
+    let releaseSlow: ((v: any) => void) | undefined
+    let firstSlow: string | undefined
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t7b_${++seq}_${String(args.body?.title).split("/").pop()}` }
+        },
+        prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          prompts.push({ session: args.path.id, text })
+          if (/_slow$/.test(args.path.id) && !firstSlow) firstSlow = args.path.id
+          if (args.path.id === firstSlow) {
+            // the first session of the slow agent never answers on its own
+            return new Promise((res) => {
+              releaseSlow = res
+            })
+          }
+          return Promise.resolve({ info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id}` }] })
+        },
+        async abort(args: any) {
+          releaseSlow?.({ info: { ...assistantMsg(args.path.id), error: { name: "MessageAbortedError", data: { message: "aborted" } } }, parts: [] })
+          releaseSlow = undefined
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const engine = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const done = engine.run({ script: S7 })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    const s1 = await waitFor((s) => Object.values(s.agents).some((a: any) => a.label === "slow" && a.status === "running" && a.attempts === 1), "slow running")
+    const slow = Object.values(s1.agents).find((a: any) => a.label === "slow") as any
+    const firstSession = slow.sessionId
+    assert.ok(firstSession.endsWith("_slow"), firstSession)
+    assert.ok(slow.tokens === 0 || slow.tokens > 0)
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "restart", agentId: slow.id, note: "focus on X", at: 1 }))
+    const r = await done
+    assert.equal(r.status, "completed", `run should complete, error=${r.error}`)
+    const s2 = stateOf()
+    const a = s2.agents[slow.id]
+    assert.equal(a.status, "completed")
+    assert.notEqual(a.sessionId, firstSession, "a new session was opened")
+    assert.equal(a.restarts, 1)
+    assert.equal(a.attempts, 2, "one prompt per session")
+    assert.equal(a.retryNote, "focus on X")
+    assert.ok(a.tokens > 0, "billed tokens of the aborted call are kept")
+    const slowPrompts = prompts.filter((p) => /_slow$/.test(p.session))
+    assert.equal(slowPrompts.length, 2)
+    assert.equal(slowPrompts[0].session, firstSession)
+    assert.equal(slowPrompts[1].session, a.sessionId)
+    assert.ok(/--- TASK ---\nslow task/.test(slowPrompts[1].text), "the second prompt is the full task again")
+    assert.ok(/Note from the user: focus on X/.test(slowPrompts[1].text), slowPrompts[1].text)
+    assert.ok(!/follow-up in the same session/.test(slowPrompts[1].text), "not framed as a follow-up")
+    assert.equal(JSON.parse(r.result!).slow, `done ${a.sessionId}`)
+    assert.ok(s2.logs.some((l: any) => /slow: starting over in a fresh session with your note/.test(l.message)), "log line")
+    console.log("  ok: restart opened a new session, sent the task again, run completed")
+  }
+
+  // ---- test 7c: t delivers a message to a running agent in its own session ----------
+  console.log("test 7c: t interrupts the running agent and continues it in the same session with the text")
+  {
+    const S7 = `
+export const meta = { name: "t7c", description: "message one agent", phases: [{ title: "A" }] }
+phase("A")
+return { slow: await agent("slow task", { label: "slow" }) }
+`
+    let seq = 0
+    const prompts: Array<{ session: string; text: string }> = []
+    let releaseSlow: ((v: any) => void) | undefined
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t7c_${++seq}_${String(args.body?.title).split("/").pop()}` }
+        },
+        prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          prompts.push({ session: args.path.id, text })
+          if (!/follow-up/.test(text)) {
+            return new Promise((res) => {
+              releaseSlow = res
+            })
+          }
+          return Promise.resolve({ info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id}` }] })
+        },
+        async abort(args: any) {
+          releaseSlow?.({ info: { ...assistantMsg(args.path.id), error: { name: "MessageAbortedError", data: { message: "aborted" } } }, parts: [] })
+          releaseSlow = undefined
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const engine = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const done = engine.run({ script: S7 })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    const s1 = await waitFor((s) => Object.values(s.agents).some((a: any) => a.status === "running" && a.attempts === 1), "slow running")
+    const slow = Object.values(s1.agents)[0] as any
+    // an empty message is ignored and does not interrupt
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "message", agentId: slow.id, note: "   ", at: 1 }))
+    await waitFor((s) => s.logs.some((l: any) => /empty message ignored/.test(l.message)), "empty message logged")
+    assert.equal(prompts.length, 1, "no interruption for an empty message")
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "message", agentId: slow.id, note: "also check the tests folder", at: 2 }))
+    const r = await done
+    assert.equal(r.status, "completed", `run should complete, error=${r.error}`)
+    const a = stateOf().agents[slow.id]
+    assert.equal(a.sessionId, slow.sessionId, "same session")
+    assert.equal(a.attempts, 2)
+    assert.equal(prompts.length, 2)
+    assert.ok(/follow-up in the same session/.test(prompts[1].text), "delivered as a follow-up")
+    assert.ok(/Note from the user: also check the tests folder/.test(prompts[1].text), prompts[1].text)
+    assert.ok(!/did not go through/.test(prompts[1].text), "no failure framing for a plain message")
+    assert.ok(stateOf().logs.some((l: any) => /slow: your message is delivered/.test(l.message)))
+    console.log("  ok: message interrupted, follow-up carried the text, same session")
+  }
+
+  // ---- test 7d: S after the run ended redoes even a completed agent from scratch ----
+  console.log("test 7d: resume with restartAgents re-runs a completed agent in a fresh session, the rest replay")
+  {
+    const S7 = `
+export const meta = { name: "t7d", description: "restart a completed agent", phases: [{ title: "A" }] }
+phase("A")
+const [a, b] = await parallel([() => agent("task a", { label: "a" }), () => agent("task b", { label: "b" })])
+return { a, b }
+`
+    let seq = 0
+    const prompts: Array<{ session: string; text: string }> = []
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t7d_${++seq}_${String(args.body?.title).split("/").pop()}` }
+        },
+        async prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          prompts.push({ session: args.path.id, text })
+          return { info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id} #${prompts.length}` }] }
+        },
+        async abort() {
+          return true
+        },
+        async get(args: any) {
+          return { id: args.path.id }
+        },
+      },
+    }
+    const rid = generateRunId()
+    const e1 = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const r1 = await e1.run({ script: S7 })
+    assert.equal(r1.status, "completed", r1.error)
+    const s1 = JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const idA = s1.agentOrder.find((id: string) => s1.agents[id].label === "a")
+    const idB = s1.agentOrder.find((id: string) => s1.agents[id].label === "b")
+    const oldSessionA = s1.agents[idA].sessionId
+    const prior = loadPriorRun(runsRoot, rid)!
+    assert.equal(prior.replayable, 2)
+    const e2 = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const r2 = await e2.run({ resume: prior, retryNotes: { [idA]: "second opinion" }, restartAgents: [idA] })
+    assert.equal(r2.status, "completed", r2.error)
+    const s2 = JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const A = Object.values(s2.agents).find((x: any) => x.label === "a") as any
+    const B = Object.values(s2.agents).find((x: any) => x.label === "b") as any
+    assert.equal(B.replayed, true, "b replays")
+    assert.ok(!A.replayed && !A.continued, "a is neither replayed nor continued")
+    assert.notEqual(A.sessionId, oldSessionA, "a got a fresh session")
+    assert.equal(A.restarts, 1)
+    assert.equal(A.retryNote, "second opinion")
+    assert.equal(prompts.length, 3, "only a was prompted again")
+    assert.ok(/--- TASK ---\ntask a/.test(prompts[2].text) && /Note from the user: second opinion/.test(prompts[2].text), prompts[2].text)
+    assert.equal(JSON.parse(r2.result!).a, `done ${A.sessionId} #3`)
+    assert.ok(s2.logs.some((l: any) => /1 starts over in a fresh session/.test(l.message)), s2.logs.map((l: any) => l.message).join("\n"))
+    console.log("  ok: completed agent left the replay set, ran fresh with the note, the other replayed")
+  }
+
   // ---- test 8: resume of a dead run continues failed agents in their session, with a note --
   console.log("test 8: resume with retryNotes — the failed agent continues its old session with the note")
   {

@@ -49,7 +49,7 @@ export interface WorkflowStore {
   wasNotified: (runId: string) => boolean
 }
 
-export type ControlAction = "pause" | "resume" | "stop" | "retry"
+export type ControlAction = "pause" | "resume" | "stop" | "retry" | "restart" | "message"
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 const POLL_MS = 250
@@ -255,7 +255,7 @@ export function createStore(api: TuiPluginApi, onDispose?: (fn: () => void) => v
       try {
         const raw = readFileSync(controlPath(runsDir(), runId), "utf8")
         const a = JSON.parse(raw)?.action
-        return a === "pause" || a === "resume" || a === "stop" || a === "retry" ? a : undefined
+        return a === "pause" || a === "resume" || a === "stop" || a === "retry" || a === "restart" || a === "message" ? a : undefined
       } catch {
         return undefined
       }

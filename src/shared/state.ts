@@ -107,6 +107,8 @@ export interface AgentState {
   attempts?: number
   /** the last note the user attached to a retry */
   retryNote?: string
+  /** how many times the user started this agent over in a fresh session (S) */
+  restarts?: number
 }
 
 export interface RunLogEntry {
@@ -203,12 +205,18 @@ export function engineLiveness(
  * - `resume` continues a paused agent in the same session
  * - `retry`  continues a failed/paused/running agent in the same session with
  *            its last error and the optional `note` appended to the prompt
+ * - `message` delivers `note` to the agent in its session as a plain message
+ *            from the user: a running agent is interrupted and continues with
+ *            it, a paused or held one continues with it
+ * - `restart` aborts the agent, drops its session and starts the task over in
+ *            a fresh session (the optional `note` goes with the task); the
+ *            script keeps waiting for the result
  * - `stop`   aborts the agent and hands `null` to the script (skip)
- * `retry` on a run with no live engine resumes the whole run and continues that
- * agent with the note.
+ * `retry` / `restart` on a run with no live engine resume the whole run and
+ * continue (or start over) that agent with the note.
  */
 export interface ControlState {
-  action?: "pause" | "resume" | "stop" | "retry"
+  action?: "pause" | "resume" | "stop" | "retry" | "restart" | "message"
   agentId?: string
   note?: string
   pause?: boolean

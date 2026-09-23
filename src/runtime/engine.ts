@@ -33,7 +33,7 @@ export interface EngineClient {
 }
 
 /** what the user (or the tool) asked an agent to do next */
-type Decision = { kind: "retry"; note?: string } | { kind: "skip" }
+type Decision = { kind: "retry"; note?: string } | { kind: "restart"; note?: string } | { kind: "skip" }
 
 /** why the next prompt to an agent is a follow-up rather than the task itself */
 interface FollowUp {
@@ -91,6 +91,12 @@ export interface RunOptions {
    * the note (see FollowUp).
    */
   retryNotes?: Record<string, string>
+  /**
+   * With `resume`: agents of the prior run (by id) that start over in a fresh
+   * session instead of continuing their old one — even completed ones, which
+   * are then taken out of the replay set. A note for them goes in `retryNotes`.
+   */
+  restartAgents?: string[]
 }
 
 /** what loadPriorRun() recovers from a run folder for a resume */
@@ -245,6 +251,8 @@ export class RunEngine {
   private replay: Map<string, Array<{ result: any; agent: AgentState }>> | undefined
   private continuable: Map<string, AgentState[]> | undefined
   private retryNotes: Record<string, string> = {}
+  /** agents of the prior run that start over in a fresh session (resume with restartAgents) */
+  private restartAgents = new Set<string>()
   private startedAt: number
   private resolveModelLabel: (m: ModelRef) => string
 
@@ -488,6 +496,20 @@ export class RunEngine {
       this.replay = prior.replay
       this.continuable = prior.continuable
       this.retryNotes = opts.retryNotes ?? {}
+      this.restartAgents = new Set(opts.restartAgents ?? [])
+      // an agent the user wants to start over: even a completed one leaves the
+      // replay set so its agent() call runs again (in a fresh session)
+      for (const id of this.restartAgents) {
+        const a = prior.state.agents[id]
+        if (!a || a.status !== "completed") continue
+        const key = replayKey(a.phase, a.label, a.prompt ?? "")
+        const list = this.replay.get(key)
+        const i = list?.findIndex((e) => e.agent.id === id) ?? -1
+        if (list && i >= 0) list.splice(i, 1)
+        const cont = this.continuable.get(key) ?? []
+        cont.push(a)
+        this.continuable.set(key, cont)
+      }
       this.startedAt = prior.state.startedAt || this.startedAt
     }
     const parsed = this.resolveScript(opts)
@@ -528,11 +550,13 @@ export class RunEngine {
       this.state.resumedAt = Date.now()
       this.state.resumeCount = (prior.state.resumeCount ?? 0) + 1
       const cont = [...prior.continuable.values()].reduce((n, l) => n + l.length, 0)
-      const notes = Object.keys(this.retryNotes).length
+      const fresh = this.restartAgents.size
+      const notes = Object.keys(this.retryNotes).filter((id) => this.retryNotes[id]).length
       this.logLine(
         "log",
         `resumed (${prior.replayable} completed agent${prior.replayable === 1 ? "" : "s"} replay from the journal` +
-          (cont ? `, ${cont} continue in their own session${cont === 1 ? "" : "s"}` : "") +
+          (cont - fresh > 0 ? `, ${cont - fresh} continue in their own session${cont - fresh === 1 ? "" : "s"}` : "") +
+          (fresh ? `, ${fresh} start${fresh === 1 ? "s" : ""} over in a fresh session` : "") +
           (notes ? `, ${notes} with a note from you` : "") +
           ")",
       )
@@ -734,6 +758,8 @@ export class RunEngine {
     const prior = this.takeContinuation(phaseTitle, label, agent.prompt)
 
     await this.acquireSem(this.stageDepth.getStore() ?? 0)
+    let sessionId: string | undefined
+    let followUp: FollowUp | undefined
     try {
       if (this.stopRequested) return this.cancel(agent, "run stopped")
       await this.waitIfPaused()
@@ -743,17 +769,29 @@ export class RunEngine {
       if (this.pausedAgents.has(id)) {
         const d = await this.holdForDecision(agent, "paused")
         if (d.kind === "skip") return this.cancel(agent, "stopped by user")
+        // S on an agent that never ran: nothing to throw away, the note rides along
+        if (d.kind === "restart" && d.note) followUp = { note: d.note, fresh: true }
       }
       agent.status = "running"
       agent.startedAt = Date.now()
       this.markDirty()
 
       // --- session: the agent's own earlier one (resume) or a fresh one -----
-      let sessionId: string | undefined
-      let followUp: FollowUp | undefined
       if (prior) {
         const note = this.retryNotes[prior.id]
-        if (await this.sessionExists(prior.sessionId!)) {
+        const fresh = this.restartAgents.has(prior.id)
+        if (fresh) {
+          // S after the run ended: the earlier session is dropped on purpose;
+          // what it cost stays on the agent, everything else starts from zero
+          followUp = note ? { note, fresh: true } : undefined
+          agent.restarts = (prior.restarts ?? 0) + 1
+          agent.attempts = prior.attempts ?? 0
+          agent.tokens = prior.tokens || 0
+          agent.outputTokens = prior.outputTokens || 0
+          agent.cost = prior.cost || 0
+          this.carried.set(id, { t: agent.tokens, o: agent.outputTokens, c: agent.cost })
+          this.logLine("log", `${label}: starting over in a fresh session${note ? " with your note" : ""}`)
+        } else if (await this.sessionExists(prior.sessionId!)) {
           sessionId = prior.sessionId
           agent.continued = true
           agent.startedAt = prior.startedAt ?? agent.startedAt
@@ -802,8 +840,13 @@ export class RunEngine {
         if (this.pausedAgents.has(id)) {
           const d = await this.holdForDecision(agent, "paused")
           if (d.kind === "skip") return this.cancel(agent, "stopped by user")
-          followUp = { reason: "you were paused by the user", note: d.note, fresh: false }
-          if (d.note) agent.retryNote = d.note
+          if (d.kind === "restart") {
+            followUp = await this.freshStart(agent, label, d.note)
+            sessionId = agent.sessionId
+          } else {
+            followUp = { reason: "you were paused by the user", note: d.note, fresh: false }
+            if (d.note) agent.retryNote = d.note
+          }
           agent.status = "running"
           this.markDirty()
         }
@@ -812,6 +855,13 @@ export class RunEngine {
         if (early?.kind === "skip") {
           this.decisions.delete(id)
           return this.cancel(agent, "stopped by user")
+        }
+        if (early?.kind === "restart") {
+          this.decisions.delete(id)
+          followUp = await this.freshStart(agent, label, early.note)
+          sessionId = agent.sessionId
+          agent.status = "running"
+          this.markDirty()
         }
         if (early?.kind === "retry") {
           this.decisions.delete(id)
@@ -897,8 +947,13 @@ export class RunEngine {
           this.onAgentTerminal(agent)
           return null
         }
-        followUp = { reason: agent.error, note: d.note, fresh: false }
-        if (d.note) agent.retryNote = d.note
+        if (d.kind === "restart") {
+          followUp = await this.freshStart(agent, label, d.note)
+          sessionId = agent.sessionId
+        } else {
+          followUp = { reason: agent.error, note: d.note, fresh: false }
+          if (d.note) agent.retryNote = d.note
+        }
         agent.status = "running"
         agent.error = undefined
         agent.endedAt = undefined
@@ -969,10 +1024,10 @@ export class RunEngine {
       this.logLine(
         "log",
         why === "failed"
-          ? `${agent.label} failed — R retries in its session, X skips`
+          ? `${agent.label} failed — R retries in its session, S starts over, X skips`
           : this.runPausedAgents.has(agent.id)
             ? `${agent.label} paused with the run — p resumes`
-            : `${agent.label} paused — P resumes, R retries with a note, X stops`,
+            : `${agent.label} paused — P resumes, R retries with a note, S starts over, X stops`,
       )
     }
     this.releaseSem()
@@ -990,6 +1045,44 @@ export class RunEngine {
     if (!d || this.stopRequested || this.stoppedAgents.has(agent.id)) return { kind: "skip" }
     if (d.kind === "retry") this.logLine("log", `${agent.label}: ${why === "paused" ? "resumed" : "retry"}${d.note ? " with your note" : ""}`)
     return d
+  }
+
+  /**
+   * S: start the task over. The agent's session is dropped and a new one is
+   * opened, so the next prompt is the full task again (plus the user's note).
+   * Billed tokens/cost so far stay on the agent; context, activity, live feed
+   * and tool count start from zero. An agent that was never prompted keeps its
+   * still-empty session.
+   */
+  private async freshStart(agent: AgentState, label: string, note?: string): Promise<FollowUp | undefined> {
+    if (agent.attempts) {
+      const session = unwrap(await this.deps.client.session.create({
+        body: { parentID: this.deps.mainSessionID, title: `wf/${this.state.name}/${label}` },
+      }))
+      const sessionId = session.id as string
+      if (agent.sessionId) this.sessionToAgent.delete(agent.sessionId)
+      this.sessionToAgent.set(sessionId, agent.id)
+      agent.sessionId = sessionId
+      this.deps.onChildSession?.(agent.id, sessionId)
+      this.carried.set(agent.id, { t: agent.tokens || 0, o: agent.outputTokens || 0, c: agent.cost || 0 })
+      agent.restarts = (agent.restarts ?? 0) + 1
+      agent.activity = []
+      agent.liveFeed = undefined
+      agent.liveText = undefined
+      agent.toolCalls = 0
+      agent.contextTokens = 0
+      agent.outcomeText = undefined
+      agent.continued = false
+      this.logLine("log", `${label}: starting over in a fresh session${note ? " with your note" : ""}`)
+    } else {
+      this.logLine("log", `${label}: restart before it started — runs as planned${note ? " with your note" : ""}`)
+    }
+    agent.error = undefined
+    agent.endedAt = undefined
+    if (note) agent.retryNote = note
+    this.recount()
+    this.markDirty()
+    return note ? { note, fresh: true } : undefined
   }
 
   private async sessionExists(sessionId: string): Promise<boolean> {
@@ -1163,6 +1256,8 @@ export class RunEngine {
   /**
    * One agent, by the user: pause (abort, keep the session), resume, retry
    * (continue in the same session with the last error and an optional note),
+   * message (a plain note delivered in the same session; the agent continues),
+   * restart (abort, drop the session, start the task over in a fresh one),
    * stop (abort and hand null to the script).
    */
   private controlAgent(id: string, action: string, note?: string): void {
@@ -1186,17 +1281,39 @@ export class RunEngine {
         break
       case "resume":
       case "retry":
+      case "message":
+        if (action === "message" && !note) {
+          this.logLine("log", `${a.label}: empty message ignored`)
+          return
+        }
         if (waiting || live) {
           this.decisions.set(id, { kind: "retry", note })
           if (a.status === "running") {
             // steer a running agent: interrupt it, the loop continues with the note
             this.abortAgent(a)
-            this.logLine("log", `${a.label}: interrupted, continues${note ? " with your note" : ""}`)
+            this.logLine("log", action === "message" ? `${a.label}: your message is delivered — interrupted, continues with it` : `${a.label}: interrupted, continues${note ? " with your note" : ""}`)
+          } else if (action === "message") {
+            this.logLine("log", `${a.label}: your message is delivered — continues with it`)
           }
         } else if (a.status === "completed") {
           this.logLine("log", `${a.label} already completed; retry it after the run ends (R on the run)`)
         } else {
           this.logLine("log", `${a.label}: the script already received null for it; retry after the run ends (R resumes the run)`)
+        }
+        break
+      case "restart":
+        if (waiting || live) {
+          this.decisions.set(id, { kind: "restart", note })
+          if (a.status === "running") {
+            this.abortAgent(a)
+            this.logLine("log", `${a.label}: restart requested — interrupted, starts over in a fresh session${note ? " with your note" : ""}`)
+          } else {
+            this.logLine("log", `${a.label}: restart requested${note ? " with your note" : ""}`)
+          }
+        } else if (a.status === "completed") {
+          this.logLine("log", `${a.label} already completed; start it over after the run ends (S on the agent)`)
+        } else {
+          this.logLine("log", `${a.label}: the script already received null for it; start it over after the run ends (S resumes the run)`)
         }
         break
       case "stop":

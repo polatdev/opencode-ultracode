@@ -277,6 +277,83 @@ export const plugin: TuiPluginModule = {
       ))
     }
 
+    /** t: send the agent a message in its own session; it continues its task with it */
+    const doAgentMessage = () => {
+      const hit = targetAgent()
+      if (!hit) return
+      const { run, agent } = hit
+      if (engineLive(run) && (agent.status === "completed" || ((agent.status === "failed" || agent.status === "cancelled") && !agent.held))) {
+        api.ui.toast({ variant: "warning", message: `${agent.label} is over (${agent.status}) — the script already moved on; R after the run ends re-runs it with a note`, duration: 8000 })
+        return
+      }
+      if (!engineLive(run) && agent.status === "completed") {
+        api.ui.toast({ variant: "info", message: `${agent.label} completed — S redoes it from scratch with a note` })
+        return
+      }
+      api.ui.dialog.replace(() => (
+        <api.ui.DialogPrompt
+          title={`message · ${clip(agent.label, 40)}`}
+          placeholder={agent.status === "running" ? "text for the agent — it is interrupted and continues with it" : "text for the agent — it continues its task with it"}
+          onConfirm={(text) => {
+            api.ui.dialog.clear()
+            if (!text.trim()) {
+              api.ui.toast({ variant: "info", message: "nothing sent — the message was empty" })
+              return
+            }
+            store.control(run.runId, engineLive(run) ? "message" : "retry", { agentId: agent.id, note: text.trim() })
+            api.ui.toast({
+              variant: "info",
+              message: engineLive(run)
+                ? `${agent.label}: message sent — continues in its session with it`
+                : `Resume requested for ${run.name} — ${agent.label} continues in its session with your message, completed agents replay`,
+              duration: 6000,
+            })
+          }}
+          onCancel={() => api.ui.dialog.clear()}
+        />
+      ))
+    }
+
+    /** S: start the agent over — its session is dropped, the full task is sent again in a fresh one */
+    const doAgentRestart = () => {
+      const hit = targetAgent()
+      if (!hit) return
+      const { run, agent } = hit
+      if (engineLive(run)) {
+        if (agent.status === "queued") {
+          api.ui.toast({ variant: "info", message: `${agent.label} has not started yet — nothing to restart` })
+          return
+        }
+        if (agent.status === "completed" || ((agent.status === "failed" || agent.status === "cancelled") && !agent.held)) {
+          api.ui.toast({
+            variant: "warning",
+            message: `${agent.label}: the script already has its ${agent.status === "completed" ? "result" : "null"} — press S again after the run ends to redo it from scratch`,
+            duration: 8000,
+          })
+          return
+        }
+      }
+      const what = engineLive(run) ? "start over in a fresh session" : "resume the run and start over"
+      api.ui.dialog.replace(() => (
+        <api.ui.DialogPrompt
+          title={`${what} · ${clip(agent.label, 40)}`}
+          placeholder="note for the agent, goes with the task (optional, ⏎ to skip)"
+          onConfirm={(note) => {
+            api.ui.dialog.clear()
+            store.control(run.runId, "restart", { agentId: agent.id, note: note.trim() || undefined })
+            api.ui.toast({
+              variant: "warning",
+              message: engineLive(run)
+                ? `${agent.label}: restarting${note.trim() ? " with your note" : ""} — its session is dropped, the task starts over`
+                : `Resume requested for ${run.name} — ${agent.label} starts over in a fresh session${note.trim() ? " with your note" : ""}, completed agents replay`,
+              duration: 6000,
+            })
+          }}
+          onCancel={() => api.ui.dialog.clear()}
+        />
+      ))
+    }
+
     /** P: pause a running agent (session kept) or resume a paused one */
     const doAgentPause = () => {
       const hit = targetAgent()
@@ -519,6 +596,8 @@ export const plugin: TuiPluginModule = {
         { name: "wf.run.back", run: () => goBack() },
         // one agent (run view + agent view)
         { name: "wf.agent.retry", run: () => doAgentRetry() },
+        { name: "wf.agent.restart", run: () => doAgentRestart() },
+        { name: "wf.agent.message", run: () => doAgentMessage() },
         { name: "wf.agent.pause", run: () => doAgentPause() },
         { name: "wf.agent.stop", run: () => doAgentStop() },
         // agent
@@ -582,8 +661,10 @@ export const plugin: TuiPluginModule = {
         { key: "s", cmd: "wf.run.save" },
         { key: "r", cmd: "wf.run.result" },
         { key: "shift+r", cmd: "wf.agent.retry" },
+        { key: "shift+s", cmd: "wf.agent.restart" },
         { key: "shift+p", cmd: "wf.agent.pause" },
         { key: "shift+x", cmd: "wf.agent.stop" },
+        { key: "t", cmd: "wf.agent.message" },
         { key: "!", cmd: "wf.waiting" },
         { key: "escape", cmd: "wf.run.back" },
       ],
@@ -604,8 +685,10 @@ export const plugin: TuiPluginModule = {
         { key: "e", cmd: "wf.agent.expand" },
         { key: "p", cmd: "wf.agent.prompt" },
         { key: "shift+r", cmd: "wf.agent.retry" },
+        { key: "shift+s", cmd: "wf.agent.restart" },
         { key: "shift+p", cmd: "wf.agent.pause" },
         { key: "shift+x", cmd: "wf.agent.stop" },
+        { key: "t", cmd: "wf.agent.message" },
         { key: "enter", cmd: "wf.agent.respond" },
         { key: "!", cmd: "wf.waiting" },
         { key: "escape", cmd: "wf.agent.back" },
@@ -1418,7 +1501,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
             ["x", "stop"],
             ["p", pauseLabel(store, run)],
             ["s", "save"],
-            ...(props.pane() === "agents" ? ([["R", "retry agent"], ["P", "pause agent"], ["X", "stop agent"]] as Array<[string, string]>) : []),
+            ...(props.pane() === "agents" ? ([["t", "message agent"], ["R", "retry agent"], ["S", "restart agent"], ["P", "pause agent"], ["X", "stop agent"]] as Array<[string, string]>) : []),
             ...(waiting().length ? ([["!", "answer permission"]] as Array<[string, string]>) : []),
             ["esc", "back"],
           ]}
@@ -1538,7 +1621,7 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
             </text>
           </Show>
           <Show when={a.retryNote}>
-            <SectionTitle api={api} title="Your note" hint={() => (a.attempts ? `attempt ${a.attempts}` : "")} />
+            <SectionTitle api={api} title="Your note" hint={() => [a.attempts ? `attempt ${a.attempts}` : "", a.restarts ? `fresh start ×${a.restarts}` : ""].filter(Boolean).join(" · ")} />
             <TextBlock api={api} text={() => a.retryNote ?? ""} width={bodyW} maxLines={4} fg={() => t().text} />
           </Show>
 
@@ -1615,7 +1698,9 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
             ["←→", "prev/next agent"],
             ["e", store.expandActivity() ? "hide previews" : "show previews"],
             ["p", store.fullPrompt() ? "collapse" : "expand text"],
+            ["t", "message"],
             ["R", a.status === "running" ? "steer" : "retry"],
+            ["S", "restart fresh"],
             ["P", a.status === "paused" ? "resume" : "pause"],
             ["X", a.held ? "skip" : "stop"],
             ["esc", "back"],
