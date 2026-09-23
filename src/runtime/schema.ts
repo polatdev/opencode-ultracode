@@ -65,30 +65,152 @@ function typeName(v: unknown): string {
   return typeof v
 }
 
-/** Extract the JSON value from a model's text response: last code block or last object/array literal. */
-export function extractJson(text: string): { ok: true; value: unknown } | { ok: false; error: string } {
-  const t = text.trim()
-  try {
-    return { ok: true, value: JSON.parse(t) }
-  } catch {}
-  // fenced block
+export type ExtractResult =
+  | { ok: true; value: unknown; /** set when the text only parsed after a repair; says what was fixed */ repaired?: string }
+  | { ok: false; /** what went wrong, with the JSON.parse message and a snippet of what was received — goes back to the model */ error: string }
+
+/**
+ * Extract the JSON value from a model's text response.
+ *
+ * Order: the whole text → the last fenced block → each top-level `{…}` / `[…]`
+ * span (found by a string-aware bracket scan, so a nested object never wins over
+ * the outer one and prose around the JSON does not matter). A span that does
+ * not parse gets one repair attempt for the two slips models make most: raw
+ * line breaks inside strings and trailing commas.
+ *
+ * On failure the error names the cause instead of "no JSON found": the parse
+ * error, or "cut off" when a top-level bracket never closes (output limit),
+ * plus the head and tail of what was received.
+ */
+export function extractJson(text: string): ExtractResult {
+  const t = String(text ?? "").trim()
+  if (!t) return { ok: false, error: "the response was empty" }
+
+  const whole = tryParse(t)
+  if (whole.ok) return { ok: true, value: whole.value }
+
+  // fenced block (last one wins: the final answer usually comes last)
   const fences = [...t.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)]
   for (let i = fences.length - 1; i >= 0; i--) {
-    const inner = fences[i][1].trim()
-    try {
-      return { ok: true, value: JSON.parse(inner) }
-    } catch {}
+    const hit = parseOrRepair(fences[i][1].trim())
+    if (hit.ok) return hit
   }
-  // last balanced object
-  for (const open of ["{", "["]) {
-    const close = open === "{" ? "}" : "]"
-    const start = t.lastIndexOf(open)
-    const end = t.lastIndexOf(close)
-    if (start !== -1 && end > start) {
-      try {
-        return { ok: true, value: JSON.parse(t.slice(start, end + 1)) }
-      } catch {}
+
+  // top-level bracket spans, in order of appearance
+  const spans = bracketSpans(t).filter((s) => s.depth === 0)
+  let firstError: string | undefined
+  for (const sp of spans.slice(0, 32)) {
+    if (sp.end === undefined) continue
+    const hit = parseOrRepair(t.slice(sp.start, sp.end + 1))
+    if (hit.ok) return hit
+    firstError ??= hit.error
+  }
+
+  const cut = spans.find((s) => s.end === undefined)
+  let why: string
+  if (cut) {
+    why = `the response seems cut off: the \`${t[cut.start]}\` opened at offset ${cut.start} is never closed (output-length limit?)`
+  } else if (firstError) {
+    why = `JSON.parse: ${firstError}`
+  } else {
+    why = "no JSON object or array in the response"
+  }
+  return { ok: false, error: `${why}; received ${t.length} chars: ${snippet(t)}` }
+}
+
+function tryParse(s: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  try {
+    return { ok: true, value: JSON.parse(s) }
+  } catch (e: any) {
+    return { ok: false, error: e?.message ?? String(e) }
+  }
+}
+
+function parseOrRepair(s: string): ExtractResult {
+  const direct = tryParse(s)
+  if (direct.ok) return direct
+  const fixed = repairJson(s)
+  if (fixed.notes.length) {
+    const again = tryParse(fixed.text)
+    if (again.ok) return { ok: true, value: again.value, repaired: fixed.notes.join(", ") }
+  }
+  return direct
+}
+
+/**
+ * Every `{`/`[` with its matching close, string-aware (brackets inside string
+ * literals are ignored). `end` is undefined when the bracket never closes.
+ */
+function bracketSpans(s: string): Array<{ start: number; end?: number; depth: number }> {
+  const spans: Array<{ start: number; end?: number; depth: number }> = []
+  const stack: number[] = []
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === "\\") esc = true
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') inStr = true
+    else if (c === "{" || c === "[") {
+      stack.push(spans.length)
+      spans.push({ start: i, depth: stack.length - 1 })
+    } else if (c === "}" || c === "]") {
+      const idx = stack.pop()
+      if (idx !== undefined) spans[idx].end = i
     }
   }
-  return { ok: false, error: "no JSON object found in response" }
+  return spans
+}
+
+/**
+ * Conservative repair of the slips models make most, nothing else: raw control
+ * characters inside string literals are escaped, a trailing comma before `}` or
+ * `]` is dropped. The text is otherwise untouched.
+ */
+function repairJson(s: string): { text: string; notes: string[] } {
+  let out = ""
+  let inStr = false
+  let esc = false
+  let breaks = 0
+  let commas = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === "\\") esc = true
+      else if (c === '"') inStr = false
+      else if (c === "\n" || c === "\r" || c === "\t" || c < " ") {
+        breaks++
+        out += c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`
+        continue
+      }
+      out += c
+      continue
+    }
+    if (c === '"') inStr = true
+    else if (c === ",") {
+      let j = i + 1
+      while (j < s.length && /\s/.test(s[j])) j++
+      if (s[j] === "}" || s[j] === "]") {
+        commas++
+        continue
+      }
+    }
+    out += c
+  }
+  const notes: string[] = []
+  if (breaks) notes.push(`escaped ${breaks} raw control character${breaks === 1 ? "" : "s"} inside strings`)
+  if (commas) notes.push(`removed ${commas} trailing comma${commas === 1 ? "" : "s"}`)
+  return { text: out, notes }
+}
+
+/** head and tail of the received text, one line, for the error that goes back to the model */
+function snippet(t: string): string {
+  const s = t.replace(/\s+/g, " ")
+  if (s.length <= 240) return `"${s}"`
+  return `"${s.slice(0, 120)}" … "${s.slice(-120)}"`
 }

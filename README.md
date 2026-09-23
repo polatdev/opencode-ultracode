@@ -246,6 +246,11 @@ Activity · 3 tools · 2 thoughts                                 e shows previe
 Thinking rows appear only when the provider streams reasoning. With thinking
 disabled the list holds tool calls only.
 
+When an agent's context fills up and opencode compacts the session (or the
+agent compacts it itself), that shows up as a `⊟ compact` row in the same list,
+with the context size it had just before, so the drop in the CONTEXT column
+afterwards is explained. Compactions do not count as tool calls.
+
 ### Where things live
 
 | Path                                                 | Contents                                                                                                   |

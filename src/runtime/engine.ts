@@ -18,6 +18,7 @@ import {
   runDir,
   statePath,
 } from "../shared/state.ts"
+import { fmtTok } from "../shared/format.ts"
 import { extractJson, validateSchema } from "./schema.ts"
 import { buildScriptFunction, parseScript, type AgentOpts, type Primitives } from "./script.ts"
 
@@ -330,6 +331,10 @@ export class RunEngine {
       this.onReasoningPart(a, part)
       return
     }
+    if (part?.type === "compaction") {
+      this.onCompactionPart(a, part)
+      return
+    }
     if (part?.type === "text") {
       const txt = typeof part?.text === "string" ? part.text : ""
       if (!txt.trim()) return
@@ -363,7 +368,7 @@ export class RunEngine {
         preview: undefined,
         startedAt: Date.now(),
       })
-      a.toolCalls = a.activity.filter((x) => x.kind !== "think").length
+      a.toolCalls = a.activity.filter((x) => !x.kind || x.kind === "tool").length
       this.pushLiveFeed(a, "tool", `${part.tool} ${title !== part.tool ? title : ""}`)
       this.recount()
       this.markDirty()
@@ -418,7 +423,53 @@ export class RunEngine {
     this.markDirty()
   }
 
-  private pushLiveFeed(a: AgentState, kind: "text" | "tool" | "think", text: string): void {
+  /**
+   * Context compaction becomes a "compact" activity row. The host announces the
+   * start with a `compaction` part (auto vs manual, overflow) and the end with a
+   * `session.compacted` event (see onSessionCompacted). The row records how big
+   * the context was, so the drop in the CONTEXT column afterwards is explained.
+   */
+  private onCompactionPart(a: AgentState, part: any): void {
+    const pid = typeof part?.id === "string" ? part.id : undefined
+    if (pid && a.activity.some((x) => x.kind === "compact" && x.callId === pid)) return
+    const auto = part?.auto !== false
+    const title = `${auto ? "auto" : "manual"} compaction${part?.overflow ? " · context overflow" : ""}`
+    a.activity.push({
+      kind: "compact",
+      callId: pid,
+      tool: "compact",
+      title,
+      preview: a.contextTokens ? `context before: ${fmtTok(a.contextTokens)} tokens` : undefined,
+      startedAt: Date.now(),
+    })
+    this.pushLiveFeed(a, "compact", `compacting context · ${title}`)
+    this.markDirty()
+  }
+
+  /** `session.compacted` from the host: close the open compaction row (or record one when the start was missed) */
+  onSessionCompacted(sessionId: string): void {
+    const agentId = this.sessionToAgent.get(sessionId)
+    const a = agentId ? this.state.agents[agentId] : undefined
+    if (!a) return
+    const now = Date.now()
+    const open = [...a.activity].reverse().find((x) => x.kind === "compact" && !x.endedAt)
+    if (open) open.endedAt = now
+    else {
+      a.activity.push({
+        kind: "compact",
+        tool: "compact",
+        title: "compaction",
+        preview: a.contextTokens ? `context before: ${fmtTok(a.contextTokens)} tokens` : undefined,
+        startedAt: now,
+        endedAt: now,
+      })
+    }
+    this.pushLiveFeed(a, "compact", "context compacted")
+    this.logLine("log", `${a.label}: context compacted`)
+    this.markDirty()
+  }
+
+  private pushLiveFeed(a: AgentState, kind: "text" | "tool" | "think" | "compact", text: string): void {
     const line = feedLine(text)
     if (!line) return
     const feed = a.liveFeed ?? (a.liveFeed = [])
@@ -805,9 +856,15 @@ export class RunEngine {
           }
           const ex = extractJson(text)
           if (!ex.ok) {
+            // the whole reason (parse error or "cut off", plus what we received)
+            // goes back to the model in the follow-up, so it fixes the right thing
             failure = `previous response was not valid JSON: ${ex.error}`
             agent.activity.push({ tool: "StructuredOutput", title: "invalid output", preview: ex.error, startedAt: Date.now(), endedAt: Date.now() })
           } else {
+            if (ex.repaired) {
+              this.logLine("log", `${label}: JSON output repaired (${ex.repaired})`)
+              agent.activity.push({ tool: "StructuredOutput", title: "repaired output", preview: ex.repaired, startedAt: Date.now(), endedAt: Date.now() })
+            }
             try {
               validateSchema(ex.value, opts.schema)
               agent.outcome = ex.value

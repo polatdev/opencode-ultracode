@@ -7,7 +7,7 @@ import { join } from "node:path"
 import assert from "node:assert"
 import { generateRunId, loadPriorRun, RunEngine } from "./engine.ts"
 import { parseScript } from "./script.ts"
-import { validateSchema } from "./schema.ts"
+import { extractJson, validateSchema } from "./schema.ts"
 import { engineLiveness } from "../shared/state.ts"
 
 const tmp = mkdtempSync(join(tmpdir(), "wf-selftest-"))
@@ -176,6 +176,42 @@ phase("A")`,
     validateSchema({ a: "x" }, noReq)
     assert.throws(() => validateSchema({ a: "x", z: 1 }, noReq), /additional property not allowed/)
     console.log("  ok: optional properties accepted, undeclared ones rejected")
+  }
+
+  // ---- test 1c: JSON extraction ----------------------------------------------
+  console.log("test 1c: extractJson takes the outermost value, repairs common slips, and explains failures")
+  {
+    // prose around a nested object: the OUTER object wins (the old lastIndexOf('{') picked the inner one)
+    const nested = extractJson('Here is the result: {"a":{"b":[1,2]},"c":"x"} hope it helps')
+    assert.deepEqual(nested, { ok: true, value: { a: { b: [1, 2] }, c: "x" } })
+    // prose around an array: the array, not its last element
+    const arr = extractJson('Findings: [{"f":1},{"f":2}] done')
+    assert.ok(arr.ok && Array.isArray(arr.value) && arr.value.length === 2, JSON.stringify(arr))
+    // brackets inside strings do not confuse the scan
+    const braces = extractJson('{"code":"if (a) { return [1]; }","n":1}')
+    assert.ok(braces.ok && (braces.value as any).n === 1, JSON.stringify(braces))
+    // fenced block still works
+    const fenced = extractJson('Sure:\n```json\n{"ok":true}\n```\n')
+    assert.deepEqual(fenced, { ok: true, value: { ok: true } })
+    // raw line break inside a string + trailing comma: repaired, and the repair is reported
+    const slips = extractJson('{"notes":"line one\nline two",}')
+    assert.ok(slips.ok && (slips.value as any).notes === "line one\nline two", JSON.stringify(slips))
+    assert.ok(slips.ok && /escaped 1 raw control character/.test(slips.repaired ?? "") && /removed 1 trailing comma/.test(slips.repaired ?? ""), JSON.stringify(slips))
+    // cut off (output limit): no inner object is mistaken for the answer, the error says so
+    const cut = extractJson('{"matches":[{"file":"a.ts","score":0.9},{"file":"b.ts"')
+    assert.ok(!cut.ok, "a truncated response must not resolve to an inner object")
+    assert.ok(!cut.ok && /cut off/.test(cut.error) && /`\{` opened at offset 0/.test(cut.error) && /received 5\d chars/.test(cut.error), cut.ok ? "" : cut.error)
+    // no JSON at all: says so and shows what came back
+    const prose = extractJson("I could not find anything relevant.")
+    assert.ok(!prose.ok && /no JSON object or array/.test(prose.error) && /I could not find anything relevant/.test(prose.error), prose.ok ? "" : prose.error)
+    // invalid JSON: the real JSON.parse message reaches the caller
+    const bad = extractJson('{"a": undefined}')
+    assert.ok(!bad.ok && /JSON\.parse: /.test(bad.error) && /"a": undefined/.test(bad.error), bad.ok ? "" : bad.error)
+    // long text: head and tail only
+    const long = extractJson("x".repeat(1000))
+    assert.ok(!long.ok && /received 1000 chars/.test(long.error) && long.error.length < 400, long.ok ? "" : long.error)
+    assert.deepEqual(extractJson("   "), { ok: false, error: "the response was empty" })
+    console.log("  ok: outer value wins, repairs reported, failures explained with a snippet")
   }
 
   // ---- test 2: full demo run ----------------------------------------------
@@ -429,6 +465,7 @@ return out
     assert.equal(flakyPrompts.length, 2)
     assert.ok(/--- TASK ---/.test(flakyPrompts[0].text) && !/--- TASK ---/.test(flakyPrompts[1].text), "automatic retry is a follow-up in the same session")
     assert.ok(/Your previous attempt did not go through — previous response was not valid JSON/.test(flakyPrompts[1].text), "the follow-up carries the error")
+    assert.ok(/no JSON object or array in the response; received 19 chars: "sorry, no json here"/.test(flakyPrompts[1].text), "the follow-up shows the model what was received")
 
     // R with a note on the first, X on the second (what the TUI writes to control.json)
     writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "retry", agentId: flaky.id, note: "please just answer", at: 1 }))
@@ -823,6 +860,55 @@ return { a, b, c }
     assert.equal(out.c, `done ${byLabel(s2, "queued").sessionId}`)
     assert.equal(prompts.length, 5, "slow1 ×2, slow2 ×2, queued ×1")
     console.log("  ok: run pause interrupted the running agent, resume continued it in its session, hand-paused agent untouched")
+  }
+
+  // ---- test 13: context compaction shows up as an activity row ------------------
+  console.log("test 13: a compaction part opens a compact row, session.compacted closes it; not counted as a tool call")
+  {
+    const S13 = `
+export const meta = { name: "t13", description: "compaction", phases: [{ title: "A" }] }
+phase("A")
+return await agent("long research", { label: "res" })
+`
+    let engine!: RunEngine
+    const client = {
+      session: {
+        async create() {
+          return { id: "ses_t13" }
+        },
+        async prompt(args: any) {
+          const sid = args.path.id
+          // the host streams: a tool call, then the context fills up and is auto-compacted, then the answer
+          engine.onMessageUpdated({ ...assistantMsg(sid), id: "msg_a", tokens: { input: 150_000, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } })
+          engine.onPartUpdated({ type: "tool", id: "prt_tool", callID: "call_1", sessionID: sid, tool: "grep", state: { status: "completed", title: "grep foo", output: "x" } })
+          engine.onPartUpdated({ type: "compaction", id: "prt_cmp", sessionID: sid, messageID: "msg_b", auto: true, overflow: true })
+          engine.onSessionCompacted(sid)
+          // a second event for the same part must not add a second row
+          engine.onPartUpdated({ type: "compaction", id: "prt_cmp", sessionID: sid, messageID: "msg_b", auto: true, overflow: true })
+          return { info: { ...assistantMsg(sid), id: "msg_c", tokens: { input: 20_000, output: 50, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [{ type: "text", text: "answer" }] }
+        },
+        async abort() {
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    engine = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const r = await engine.run({ script: S13 })
+    assert.equal(r.status, "completed", r.error)
+    const s: any = JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const a = s.agents[s.agentOrder[0]]
+    const compacts = a.activity.filter((x: any) => x.kind === "compact")
+    assert.equal(compacts.length, 1, "exactly one compact row")
+    assert.equal(compacts[0].title, "auto compaction · context overflow")
+    assert.equal(compacts[0].preview, "context before: 150k tokens")
+    assert.ok(compacts[0].endedAt >= compacts[0].startedAt, "row closed by session.compacted")
+    assert.equal(a.toolCalls, 1, "compaction is not a tool call")
+    assert.equal(a.contextTokens, 20_000, "context reflects the call after the compaction")
+    assert.ok(a.liveFeed.some((f: any) => f.kind === "compact" && /compacting context/.test(f.text)), "feed has the start")
+    assert.ok(a.liveFeed.some((f: any) => f.kind === "compact" && f.text === "context compacted"), "feed has the end")
+    assert.ok(s.logs.some((l: any) => l.message === "res: context compacted"), "run log line")
+    console.log("  ok: compact row with context-before, closed on session.compacted, tool count unaffected")
   }
 
 console.log(`\nALL TESTS PASSED (${Date.now() - t0}ms total, tmp=${tmp})`)

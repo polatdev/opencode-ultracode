@@ -436,6 +436,11 @@ export default async (input: PluginInput): Promise<Hooks> => {
         const runId = m?.sessionID ? childSessionRun.get(m.sessionID) : undefined
         if (runId) active.get(runId)?.onMessageUpdated(m)
       }
+      if (e?.type === "session.compacted") {
+        const sid = e.properties?.sessionID
+        const runId = typeof sid === "string" ? childSessionRun.get(sid) : undefined
+        if (runId) active.get(runId)?.onSessionCompacted(sid)
+      }
     },
 
     dispose: async () => {

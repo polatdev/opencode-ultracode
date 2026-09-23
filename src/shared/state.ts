@@ -38,11 +38,15 @@ export interface PhaseState extends PhaseDef {
 }
 
 export interface AgentActivity {
-  /** "tool" (default) for tool calls, "think" for a reasoning/thinking block */
-  kind?: "tool" | "think"
+  /**
+   * "tool" (default) for tool calls, "think" for a reasoning/thinking block,
+   * "compact" for a context compaction (the host summarised the session because
+   * its context filled up, or the user asked for it)
+   */
+  kind?: "tool" | "think" | "compact"
   /** host tool-call id (when the host sends one) — used to match updates */
   callId?: string
-  /** tool name, e.g. "StructuredOutput" or "bash"; "think" for reasoning entries */
+  /** tool name, e.g. "StructuredOutput" or "bash"; "think" / "compact" for the other kinds */
   tool: string
   /** short title / first words of the call */
   title: string
@@ -84,8 +88,8 @@ export interface AgentState {
   outcomeText?: string
   /** latest LLM text chunk seen while the agent is running (live view) */
   liveText?: string
-  /** recent live activity (text chunks, thinking, tool calls), newest last, capped */
-  liveFeed?: { at: number; kind: "text" | "tool" | "think"; text: string }[]
+  /** recent live activity (text chunks, thinking, tool calls, compactions), newest last, capped */
+  liveFeed?: { at: number; kind: "text" | "tool" | "think" | "compact"; text: string }[]
   startedAt?: number
   endedAt?: number
   error?: string

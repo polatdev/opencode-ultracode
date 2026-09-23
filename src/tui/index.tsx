@@ -823,9 +823,18 @@ function statusGlyph(status: string | undefined, spinner: string): string {
 
 function activityTitle(a: AgentState): string {
   const thoughts = a.activity.filter((x) => x.kind === "think").length
-  const tools = a.activity.length - thoughts
-  if (!thoughts) return `Activity · ${tools}`
-  return `Activity · ${tools} tool${tools === 1 ? "" : "s"} · ${thoughts} thought${thoughts === 1 ? "" : "s"}`
+  const compactions = a.activity.filter((x) => x.kind === "compact").length
+  const tools = a.activity.length - thoughts - compactions
+  if (!thoughts && !compactions) return `Activity · ${tools}`
+  const parts = [`${tools} tool${tools === 1 ? "" : "s"}`]
+  if (thoughts) parts.push(`${thoughts} thought${thoughts === 1 ? "" : "s"}`)
+  if (compactions) parts.push(`${compactions} compaction${compactions === 1 ? "" : "s"}`)
+  return `Activity · ${parts.join(" · ")}`
+}
+
+/** marker glyph for a live-feed / activity kind */
+function kindGlyph(kind: string | undefined): string {
+  return kind === "tool" ? "⚙" : kind === "think" ? "∴" : kind === "compact" ? "⊟" : "…"
 }
 
 function statusLabel(status: string | undefined): string {
@@ -1359,7 +1368,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
               <box flexDirection="row" style={{ height: 1 }}>
                 <Glyph api={api} store={store} status={() => liveLine()?.status} width={2} />
                 <text style={{ fg: t().accent }}>{clip(liveLine()!.label, 22)}</text>
-                <text style={{ fg: liveLine()!.kind === "tool" ? t().text : t().textMuted }}>{`  ${clip(liveLine()!.text, Math.max(10, width() - phasesW() - 46))}`}</text>
+                <text style={{ fg: liveLine()!.kind === "tool" ? t().text : liveLine()!.kind === "compact" ? t().warning : t().textMuted }}>{`  ${clip(liveLine()!.text, Math.max(10, width() - phasesW() - 46))}`}</text>
                 <text style={{ flexGrow: 1 }} />
                 <text style={{ fg: t().textMuted }}>{age(liveLine()!.at)}</text>
               </box>
@@ -1548,8 +1557,8 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
               {(e) => (
                 <box flexDirection="row" style={{ height: 1 }}>
                   <text style={{ fg: t().textMuted, width: 8 }}>{cellR(`${age(e.at)}`, 7)}</text>
-                  <text style={{ fg: e.kind === "tool" ? t().accent : t().textMuted, width: 2 }}>{e.kind === "tool" ? "⚙" : e.kind === "think" ? "∴" : "…"}</text>
-                  <text style={{ fg: e.kind === "tool" ? t().text : t().textMuted }}>{clip(e.text, bodyW() - 12)}</text>
+                  <text style={{ fg: e.kind === "tool" ? t().accent : e.kind === "compact" ? t().warning : t().textMuted, width: 2 }}>{kindGlyph(e.kind)}</text>
+                  <text style={{ fg: e.kind === "tool" ? t().text : e.kind === "compact" ? t().warning : t().textMuted }}>{clip(e.text, bodyW() - 12)}</text>
                 </box>
               )}
             </For>
@@ -1573,8 +1582,8 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
             {(act) => (
               <box flexDirection="column">
                 <box flexDirection="row" style={{ height: 1 }}>
-                  <text style={{ fg: act.endedAt ? t().success : t().accent, width: 2 }}>{act.endedAt ? "✓" : store.spinner()}</text>
-                  <text style={{ fg: act.kind === "think" ? t().textMuted : t().text }}>{act.tool}</text>
+                  <text style={{ fg: act.kind === "compact" ? t().warning : act.endedAt ? t().success : t().accent, width: 2 }}>{act.kind === "compact" ? (act.endedAt ? "⊟" : store.spinner()) : act.endedAt ? "✓" : store.spinner()}</text>
+                  <text style={{ fg: act.kind === "think" ? t().textMuted : act.kind === "compact" ? t().warning : t().text }}>{act.tool}</text>
                   <text style={{ fg: t().textMuted }}>{act.title && act.title !== act.tool ? `  ${clip(oneLine(act.title), Math.max(10, bodyW() - act.tool.length - 14))}` : ""}</text>
                   <text style={{ flexGrow: 1 }} />
                   <text style={{ fg: t().textMuted }}>{fmtElapsed(act.startedAt, act.endedAt, store.now())}</text>
