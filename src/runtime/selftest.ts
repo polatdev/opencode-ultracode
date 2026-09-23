@@ -8,7 +8,7 @@ import assert from "node:assert"
 import { generateRunId, loadPriorRun, RunEngine } from "./engine.ts"
 import { parseScript } from "./script.ts"
 import { extractJson, validateSchema } from "./schema.ts"
-import { engineLiveness } from "../shared/state.ts"
+import { engineLiveness, pendingSlots, phaseTotal, type PhaseDef, type RunState } from "../shared/state.ts"
 
 const tmp = mkdtempSync(join(tmpdir(), "wf-selftest-"))
 const opencodeDir = join(tmp, ".opencode")
@@ -1148,6 +1148,87 @@ return await agent("long research", { label: "res" })
     assert.ok(a.liveFeed.some((f: any) => f.kind === "compact" && f.text === "context compacted"), "feed has the end")
     assert.ok(s.logs.some((l: any) => l.message === "res: context compacted"), "run log line")
     console.log("  ok: compact row with context-before, closed on session.compacted, tool count unaffected")
+  }
+
+  // ---- test 14: meta.phases agents: pending slots before the script gets there ----
+  console.log("test 14: meta.phases `agents` counts every planned agent from the start; completed drops unused slots, failed keeps them")
+  {
+    for (const bad of ["-1", "1.5", '"3"', '[""]', "[1]", "1001"]) {
+      assert.throws(
+        () => parseScript(`export const meta = { name: "x", description: "d", phases: [{ title: "A", agents: ${bad} }] }\nphase("A")`),
+        /agents must be a count/,
+        `should reject agents: ${bad}`,
+      )
+    }
+    assert.equal(parseScript(`export const meta = { name: "x", description: "d", phases: [{ title: "A", agents: 0 }, { title: "B", agents: ["b:1"] }] }\n`).meta.phases?.length, 2)
+
+    const labels: Record<string, { label: string }> = { a1: { label: "a" }, b1: { label: "b" }, c1: { label: "c" }, x1: { label: "x" }, y1: { label: "y" } }
+    const slots = (agents: PhaseDef["agents"], ids: string[]) => pendingSlots({ agents, agentIds: ids }, labels)
+    assert.deepEqual(slots(["a", "b", "c"], []), ["a", "b", "c"])
+    assert.deepEqual(slots(["a", "b", "c"], ["b1"]), ["a", "c"], "a spawned agent fills its own slot")
+    assert.deepEqual(slots(["a", "b", "c"], ["x1"]), ["b", "c"], "an unplanned label fills the first free slot")
+    assert.deepEqual(slots(["a", "b", "c"], ["c1", "x1"]), ["b"])
+    assert.deepEqual(slots(3, ["x1"]), ["", ""], "a bare count has anonymous slots")
+    assert.deepEqual(slots(2, ["a1", "b1", "c1"]), [], "spawning more than planned just grows the phase")
+    assert.deepEqual(slots(undefined, ["a1"]), [])
+    assert.equal(phaseTotal({ agents: 2, agentIds: ["a1", "b1", "c1"] }), 3)
+    assert.equal(phaseTotal({ agents: ["a", "b"], agentIds: ["y1"] }), 2)
+
+    const META14 = `export const meta = { name: "t14", description: "planned agents", phases: [
+  { title: "Scan", agents: ["scan:a", "scan:b", "scan:c"] },
+  { title: "Check", agents: 2 },
+  { title: "Report", agents: 1 },
+  { title: "Extra" },
+] }
+phase("Scan")
+await parallel(["a", "b", "c"].map((k) => () => agent("scan " + k, { label: "scan:" + k })))
+`
+    // Check spawns one agent fewer than it planned
+    const S14 = META14 + `phase("Check")
+await agent("check 1", { label: "check:1" })
+phase("Report")
+return await agent("report", { label: "report" })
+`
+    const seen: Record<string, { total: number; count: number; pending: string[][] }> = {}
+    let e14: RunEngine | undefined
+    const client = {
+      session: {
+        async create() {
+          return { id: `ses_t14_${++sessionSeq}` }
+        },
+        async prompt(args: any) {
+          const task = String(args.body?.parts?.[0]?.text ?? "").split("--- TASK ---")[1]?.trim() ?? ""
+          const s = (e14 as any).state as RunState
+          seen[task] = { total: s.agentTotal!, count: s.agentCount, pending: s.phases.map((p) => pendingSlots(p, s.agents)) }
+          return { info: assistantMsg(args.path.id), parts: [{ type: "text", text: "ok " + task }] }
+        },
+        async abort() {
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    e14 = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const r = await e14.run({ script: S14 })
+    assert.equal(r.status, "completed", r.error)
+    assert.deepEqual(seen["scan a"], { total: 6, count: 3, pending: [[], ["", ""], [""], []] }, "Check and Report are pending while Scan runs")
+    assert.deepEqual(seen["check 1"], { total: 6, count: 4, pending: [[], [""], [""], []] })
+    assert.deepEqual(seen["report"], { total: 6, count: 5, pending: [[], [""], [], []] }, "the unused Check slot stays until the run ends")
+    const s: any = JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    assert.equal(s.agentTotal, 5, "a completed run drops the slots it never filled")
+    assert.equal(s.agentCount, 5)
+    assert.ok(s.phases.every((p: any) => p.agents === undefined))
+    const start = readFileSync(join(runsRoot, rid, "journal.jsonl"), "utf8").split("\n").map((l) => (l ? JSON.parse(l) : null)).find((j) => j?.type === "run-start")
+    assert.equal(start.agentEstimate, 6, "journal records the planned agent count")
+
+    const rid2 = generateRunId()
+    e14 = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid2)
+    const r2 = await e14.run({ script: META14 + `throw new Error("boom")\n` })
+    assert.equal(r2.status, "failed")
+    const s2: any = JSON.parse(readFileSync(join(runsRoot, rid2, "state.json"), "utf8"))
+    assert.equal(s2.agentTotal, 6, "a failed run keeps the agents that never got to run")
+    assert.equal(s2.agentDone, 3)
+    console.log("  ok: 6 agents planned up front (3/2/1), progress 5/5 on completion, 3/6 on failure")
   }
 
 console.log(`\nALL TESTS PASSED (${Date.now() - t0}ms total, tmp=${tmp})`)

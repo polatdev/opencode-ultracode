@@ -40,6 +40,13 @@ export function parseScript(script: string): ParsedScript {
     throw new Error("meta.description is required (one line, shown in the approval dialog)")
   for (const p of meta.phases ?? []) {
     if (!p.title) throw new Error("each meta.phases entry needs a title")
+    const n = p.agents
+    if (n === undefined) continue
+    const ok = Array.isArray(n)
+      ? n.length <= 1000 && n.every((l) => typeof l === "string" && l.length > 0)
+      : typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 1000
+    if (!ok)
+      throw new Error(`meta.phases "${p.title}": agents must be a count (0-1000) or an array of agent labels, e.g. agents: 3 or agents: ['review:bugs', 'review:perf']`)
   }
   // meta becomes whitespace of the same shape (newlines kept) so line numbers in
   // lint messages and runtime errors match the file the author is looking at

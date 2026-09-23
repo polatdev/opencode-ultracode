@@ -26,6 +26,12 @@ export interface PhaseDef {
   title: string
   detail?: string
   model?: string
+  /**
+   * agents the phase is expected to spawn: a count, or their labels. They show
+   * as pending rows (and count toward the run's progress) before the script
+   * reaches them; a phase that spawns more simply grows
+   */
+  agents?: number | string[]
 }
 
 export interface PhaseState extends PhaseDef {
@@ -132,6 +138,11 @@ export interface RunState {
   logs: RunLogEntry[]
   /** total agents spawned so far */
   agentCount: number
+  /**
+   * spawned agents plus the ones meta.phases still expects (see PhaseDef.agents):
+   * the denominator of the run's progress. Missing in state files of older runs.
+   */
+  agentTotal?: number
   /** agents that reached a terminal state */
   agentDone: number
   startedAt: number
@@ -228,6 +239,41 @@ export interface ControlState {
 /** true when the script has this agent's final answer (null counts) */
 export function isSettled(a: Pick<AgentState, "status" | "held">): boolean {
   return a.status !== "queued" && a.status !== "running" && a.status !== "paused" && !a.held
+}
+
+/**
+ * The agents a phase still expects but the script has not spawned yet, one
+ * entry per slot: its planned label, or "" when meta only gave a count. A
+ * spawned agent fills the slot with its own label, else the first free one.
+ */
+export function pendingSlots(p: Pick<PhaseState, "agents" | "agentIds">, agents: Record<string, Pick<AgentState, "label">>): string[] {
+  const plan = p.agents
+  const left = plannedCount(plan) - p.agentIds.length
+  if (left <= 0) return []
+  const free = Array.isArray(plan) ? plan.map(String) : []
+  let unmatched = 0
+  for (const id of p.agentIds) {
+    const i = free.indexOf(agents[id]?.label ?? "")
+    if (i >= 0) free.splice(i, 1)
+    else unmatched++
+  }
+  free.splice(0, unmatched)
+  while (free.length < left) free.push("")
+  return free
+}
+
+/** agents shown for a phase: spawned plus pending */
+export function phaseTotal(p: Pick<PhaseState, "agents" | "agentIds">): number {
+  return Math.max(plannedCount(p.agents), p.agentIds.length)
+}
+
+function plannedCount(plan: PhaseDef["agents"]): number {
+  return Array.isArray(plan) ? plan.length : typeof plan === "number" ? plan : 0
+}
+
+/** denominator of a run's progress (older state files have no agentTotal) */
+export function runTotal(r: Pick<RunState, "agentTotal" | "agentCount">): number {
+  return Math.max(r.agentTotal ?? 0, r.agentCount)
 }
 
 // --- wire helpers -----------------------------------------------------------

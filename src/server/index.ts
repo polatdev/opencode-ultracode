@@ -29,7 +29,7 @@ Do NOT use workflows for trivial or single-file tasks.
 For script format (meta block, primitives, patterns), load the \`workflow-authoring\` skill (bundled with this plugin) before writing a script.`
 
 const TOOL_DESCRIPTION = `Run a multi-agent workflow: parallel sub-agents over phases with structured outputs, for tasks too large for one pass.
-Args: one of \`script\` (inline JS workflow, must start with \`export const meta = { name, description, phases? }\`), \`scriptPath\` (file), or \`name\` (saved workflow in .opencode/workflows/). Optional \`args\` passed to the script.
+Args: one of \`script\` (inline JS workflow, must start with \`export const meta = { name, description, phases? }\`; give each phase with a fixed fan-out its \`agents\` count so the user sees every agent as pending from the start), \`scriptPath\` (file), or \`name\` (saved workflow in .opencode/workflows/). Optional \`args\` passed to the script.
 The run starts in the background after the user approves the plan; a result turn is delivered when it finishes. The user can watch progress in /workflows (phases, per-agent model/tokens/time, stop/pause, and per-agent retry/restart/pause/stop).
 A failed agent does not hand null to the script right away: the script waits while the user retries it in the same session (R, with a note), starts it over in a fresh session (S) or skips it (X).
 \`resumeRunId\`: restart a run that was stopped or whose engine died (opencode exited while it ran). Completed agents replay from the journal; unfinished agents continue in their own sessions. With \`retryAgentId\` (+ \`retryNote\`) one failed agent of a stopped OR completed run is retried in its session and the script re-executes with its new result; with \`retryFresh: true\` that agent (even a completed one) starts over in a fresh session instead. The user can also do this with \`p\` / \`R\` / \`S\` in /workflows.
@@ -156,7 +156,11 @@ export default async (input: PluginInput): Promise<Hooks> => {
     return {
       name: parsed.meta.name,
       description: parsed.meta.description,
-      phases: (parsed.meta.phases ?? []).map((p) => p.title),
+      // "Review (3 agents)" when the phase declares its fan-out
+      phases: (parsed.meta.phases ?? []).map((p) => {
+        const n = Array.isArray(p.agents) ? p.agents.length : p.agents
+        return typeof n === "number" ? `${p.title} (${n} agent${n === 1 ? "" : "s"})` : p.title
+      }),
       warnings: parsed.warnings,
     }
   }

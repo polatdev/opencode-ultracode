@@ -191,7 +191,9 @@ automatically in every project the plugin is loaded in.
 export const meta = {
   name: 'review-changes',
   description: 'Review changed files across dimensions, verify each finding',
-  phases: [{ title: 'Review' }, { title: 'Verify' }, { title: 'Synthesize' }],
+  // agents: listed as pending in /workflows before the script gets there;
+  // Verify has none because it runs one agent per finding
+  phases: [{ title: 'Review', agents: ['review:bugs', 'review:perf'] }, { title: 'Verify' }, { title: 'Synthesize', agents: 1 }],
 }
 
 const FINDING = { type: 'object', properties: { findings: { type: 'array' } }, required: ['findings'] }
@@ -223,7 +225,7 @@ return await agent(`Write the final report for these findings: ${JSON.stringify(
 | `agent(prompt, opts?)`       | Spawns a sub-agent in its own session. Resolves to the schema-validated object or the final text; `null` when the agent is stopped or when the user skips a failed agent (see above). `opts`: `label`, `phase`, `schema`, `model`, `agentType` (an opencode agent such as `explore` or `general`). Sub-agents never get the `workflow` tool. |
 | `parallel(thunks)`           | Runs `Array<() => Promise>` concurrently and waits for all of them. A throwing thunk becomes `null`.                                                                 |
 | `pipeline(items, ...stages)` | Runs each item through every stage independently, with no barrier between stages. When the concurrency cap is hit, later stages get free slots first, so items flow through end to end. The default choice. |
-| `phase(title)`               | Starts a display phase. Use the same titles as `meta.phases`.                                                                                                        |
+| `phase(title)`               | Starts a display phase. Use the same titles as `meta.phases`. A `meta.phases` entry can declare `agents` (a count or the labels) so those agents show as pending, and count toward progress, from the start. |
 | `log(message)`               | Narrator line shown in the run view.                                                                                                                                 |
 | `args`                       | Whatever the tool call passed as `args`.                                                                                                                             |
 | `budget`                     | `{ total, spent(), remaining() }`. `agent()` throws once `total` is reached.                                                                                         |

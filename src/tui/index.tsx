@@ -12,7 +12,7 @@
 
 import type { TuiPluginApi, TuiPluginModule, TuiThemeCurrent } from "@opencode-ai/plugin/tui"
 import type { RGBA, ScrollBoxRenderable } from "@opentui/core"
-import { createEffect, createMemo, For, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, For, Index, on, onCleanup, Show } from "solid-js"
 import { createSignal } from "solid-js"
 import {
   cell,
@@ -29,7 +29,7 @@ import {
   shortModel,
   wrapWords,
 } from "../shared/format.ts"
-import { isSettled, type AgentState, type PhaseState, type RunState } from "../shared/state.ts"
+import { isSettled, pendingSlots, phaseTotal, runTotal, type AgentState, type PhaseState, type RunState } from "../shared/state.ts"
 import { createStore, isLive, type WorkflowStore } from "./store.ts"
 import { createRequestStore, describeRequest, type PendingRequest, type PermissionReply, type RequestStore } from "./requests.ts"
 
@@ -778,7 +778,7 @@ export const plugin: TuiPluginModule = {
         try {
           api.attention.notify({
             title: `Workflow ${r.status}`,
-            message: `${r.name} — ${r.agentDone}/${r.agentCount} agents, ${fmtCtx(r.totalContextTokens)} context, ${fmtTokens(r.totalTokens)} billed, ${fmtCost(r.totalCost)}`,
+            message: `${r.name} — ${r.agentDone}/${runTotal(r)} agents, ${fmtCtx(r.totalContextTokens)} context, ${fmtTokens(r.totalTokens)} billed, ${fmtCost(r.totalCost)}`,
             sound: { name: r.status === "failed" ? "error" : "done" },
           })
         } catch {}
@@ -1129,8 +1129,8 @@ function ListScreen(props: ScreenProps & { sel: () => number }) {
                     {cell(run.name, nameW() - 1)}
                   </text>
                   <text style={{ fg: tone(statusTone(rowStatus(run))), width: W.status, attributes: rowStatus(run) === "waiting" ? BOLD : 0 }}>{cell(statusLabel(rowStatus(run)), W.status)}</text>
-                  <Bar api={api} done={() => run.agentDone} total={() => run.agentCount} width={W.bar - 1} tone={() => (run.status === "failed" ? "error" : run.status === "completed" ? "success" : "accent")} />
-                  <text style={{ fg: dim(), width: W.count + 1 }}>{` ${run.agentDone}/${run.agentCount}`}</text>
+                  <Bar api={api} done={() => run.agentDone} total={() => runTotal(run)} width={W.bar - 1} tone={() => (run.status === "failed" ? "error" : run.status === "completed" ? "success" : "accent")} />
+                  <text style={{ fg: dim(), width: W.count + 1 }}>{` ${run.agentDone}/${runTotal(run)}`}</text>
                   <text style={{ fg: dim(), width: W.tok }}>{cellR(fmtCtxCell(run.totalContextTokens), W.tok)}</text>
                   <Show when={wide()}>
                     <text style={{ fg: faint(), width: W.billed }}>{cellR(fmtTok(run.totalTokens), W.billed)}</text>
@@ -1159,7 +1159,7 @@ function ListScreen(props: ScreenProps & { sel: () => number }) {
             <text style={{ fg: t().text }}>{clip(oneLine(run.description) || "—", store.size().width - 8)}</text>
             <box flexDirection="row">
               <text style={{ fg: t().textMuted }}>phases </text>
-              <text style={{ fg: t().text }}>{clip(run.phases.map((p: PhaseState) => `${p.title} ${p.done}/${p.agentIds.length}`).join("  ▸  ") || "—", store.size().width - 40)}</text>
+              <text style={{ fg: t().text }}>{clip(run.phases.map((p: PhaseState) => `${p.title} ${p.done}/${phaseTotal(p)}`).join("  ▸  ") || "—", store.size().width - 40)}</text>
               <text style={{ flexGrow: 1 }} />
               <text style={{ fg: t().textMuted }}>{clip(modelsOf(run), 28)}</text>
             </box>
@@ -1244,6 +1244,12 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
   const width = () => store.size().width
   const narrow = () => width() < 110
   const phase = (): PhaseState | undefined => run.phases[store.selPhase()] ?? run.phases[0]
+  /** agents meta.phases announced for the selected phase that the script has not spawned yet */
+  const pending = createMemo(() => {
+    const p = phase()
+    return p ? pendingSlots(p, run.agents) : []
+  })
+  const shownCount = () => (phase()?.agentIds.length ?? 0) + pending().length
   const elapsed = () => (run.endedAt ? run.endedAt - run.startedAt : store.now() - run.startedAt)
   const live = () => isLive(run.status)
   const phasesW = () => (narrow() ? 26 : 32)
@@ -1323,8 +1329,8 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
           <text style={{ fg: tone(statusTone(shownStatus(store, run))), attributes: BOLD }}>{statusLabel(shownStatus(store, run)).toUpperCase()}</text>
         </box>
         <box flexDirection="row" style={{ height: 1 }}>
-          <Bar api={api} done={() => run.agentDone} total={() => run.agentCount} width={narrow() ? 14 : 24} tone={() => (run.status === "failed" ? "error" : run.status === "completed" ? "success" : "accent")} />
-          <text style={{ fg: t().text }}>{` ${run.agentDone}/${run.agentCount} agents`}</text>
+          <Bar api={api} done={() => run.agentDone} total={() => runTotal(run)} width={narrow() ? 14 : 24} tone={() => (run.status === "failed" ? "error" : run.status === "completed" ? "success" : "accent")} />
+          <text style={{ fg: t().text }}>{` ${run.agentDone}/${runTotal(run)} agents`}</text>
           <text style={{ fg: t().textMuted }}>{`   ${fmtDuration(elapsed())}   ${fmtCtx(run.totalContextTokens)}`}</text>
           <text style={{ fg: faint() }}>{`   billed ${fmtTokens(run.totalTokens)}`}</text>
           <text style={{ fg: t().textMuted }}>{`   ${fmtCost(run.totalCost)}`}</text>
@@ -1356,7 +1362,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
         <box
           flexDirection="column"
           style={{ width: phasesW(), border: true, borderStyle: "rounded", borderColor: props.pane() === "phases" ? t().borderActive : t().border, overflow: "hidden" }}
-          title={` Phases ${run.phases.length ? `${run.phases.filter((p) => p.agentIds.length && p.done === p.agentIds.length).length}/${run.phases.length}` : ""} `}
+          title={` Phases ${run.phases.length ? `${run.phases.filter((p) => p.agentIds.length && p.done === phaseTotal(p)).length}/${run.phases.length}` : ""} `}
           titleColor={props.pane() === "phases" ? t().accent : t().textMuted}
         >
           <scrollbox ref={(el) => (phaseScroll = el)} style={{ flexGrow: 1 }} scrollY={true} scrollX={false}>
@@ -1368,13 +1374,13 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
             <For each={run.phases}>
               {(p, i) => {
                 const isSel = () => store.selPhase() === i()
-                const total = () => p.agentIds.length
+                const total = () => phaseTotal(p)
                 const running = () => p.agentIds.some((id) => run.agents[id]?.status === "running")
                 const done = () => total() > 0 && p.done === total()
                 const failed = () => p.agentIds.some((id) => run.agents[id]?.status === "failed")
                 const heldHere = () => p.agentIds.some((id) => run.agents[id]?.held || run.agents[id]?.status === "paused")
                 const blocked = () => waitingIn(p)
-                const glyph = () => (blocked() ? "⚠" : heldHere() && !running() ? "‖" : running() ? store.spinner() : done() ? (failed() ? "✗" : "✓") : total() ? "◔" : "○")
+                const glyph = () => (blocked() ? "⚠" : heldHere() && !running() ? "‖" : running() ? store.spinner() : done() ? (failed() ? "✗" : "✓") : p.agentIds.length ? "◔" : "○")
                 const gTone = (): Tone => (blocked() ? "warning" : heldHere() && !running() ? "error" : running() ? "accent" : done() ? (failed() ? "error" : "success") : "muted")
                 const titleW = () => phasesW() - 2 - 2 - 3 - 8 - 1
                 return (
@@ -1394,7 +1400,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
         <box
           flexDirection="column"
           style={{ flexGrow: 1, border: true, borderStyle: "rounded", borderColor: props.pane() === "agents" ? t().borderActive : t().border, overflow: "hidden" }}
-          title={` ${clip(phase()?.title ?? "Agents", 30)} · ${phase()?.agentIds.length ?? 0} agent${(phase()?.agentIds.length ?? 0) === 1 ? "" : "s"} `}
+          title={` ${clip(phase()?.title ?? "Agents", 30)} · ${shownCount()} agent${shownCount() === 1 ? "" : "s"}${pending().length ? ` · ${pending().length} pending` : ""} `}
           titleColor={props.pane() === "agents" ? t().accent : t().textMuted}
         >
           <Show when={phase()?.detail}>
@@ -1402,7 +1408,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
               <text style={{ fg: t().textMuted }}>{clip(oneLine(phase()!.detail), width() - phasesW() - 8)}</text>
             </box>
           </Show>
-          <Show when={(phase()?.agentIds.length ?? 0) === 0}>
+          <Show when={shownCount() === 0}>
             <box style={{ paddingLeft: 1, paddingTop: 1 }}>
               <text style={{ fg: t().textMuted }}>{live() ? `${store.spinner()} waiting for agents in this phase…` : "no agents ran in this phase"}</text>
             </box>
@@ -1443,6 +1449,17 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
                 )
               }}
             </For>
+            {/* announced in meta.phases, not spawned yet (not selectable) */}
+            <Index each={pending()}>
+              {(slot, i) => (
+                <box flexDirection="row" style={{ paddingLeft: 1, paddingRight: 1, height: 1 }}>
+                  <Glyph api={api} store={store} status={() => "pending"} width={A.icon} />
+                  <text style={{ fg: t().textMuted, width: labelW() }}>{cell(slot() || `agent #${(phase()?.agentIds.length ?? 0) + i + 1}`, labelW() - 1)}</text>
+                  <text style={{ flexGrow: 1 }} />
+                  <text style={{ fg: faint(), width: A.time }}>{cellR(live() ? "pending" : "not run", A.time)}</text>
+                </box>
+              )}
+            </Index>
           </scrollbox>
           {/* live strip */}
           <Show when={liveLine()} keyed={false}>
@@ -1739,7 +1756,7 @@ function ResultScreen(props: ScreenProps & { scrollRef: (el: ScrollBoxRenderable
             <box flexDirection="column" style={{ flexGrow: 1, paddingLeft: 1, paddingRight: 1, paddingTop: 1 }}>
               <box flexDirection="row" style={{ paddingLeft: 1, height: 1 }}>
                 <text style={{ fg: t().primary, attributes: BOLD }}>Result</text>
-                <text style={{ fg: t().textMuted }}>{`  ${clip(run.name, 48)}  ·  ${run.agentDone}/${run.agentCount} agents  ·  ${fmtDuration(run.endedAt ? run.endedAt - run.startedAt : 0)}  ·  ${fmtCtx(run.totalContextTokens)}`}</text>
+                <text style={{ fg: t().textMuted }}>{`  ${clip(run.name, 48)}  ·  ${run.agentDone}/${runTotal(run)} agents  ·  ${fmtDuration(run.endedAt ? run.endedAt - run.startedAt : 0)}  ·  ${fmtCtx(run.totalContextTokens)}`}</text>
                 <text style={{ fg: faint() }}>{`  ·  billed ${fmtTokens(run.totalTokens)}`}</text>
                 <text style={{ fg: t().textMuted }}>{`  ·  ${fmtCost(run.totalCost)}`}</text>
                 <text style={{ flexGrow: 1 }} />

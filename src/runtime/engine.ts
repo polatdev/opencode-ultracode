@@ -10,11 +10,13 @@ import { join } from "node:path"
 import {
   type AgentState,
   type AgentStatus,
+  type PhaseDef,
   type RunState,
   type RunStatus,
   controlPath,
   isSettled,
   journalPath,
+  phaseTotal,
   runDir,
   statePath,
 } from "../shared/state.ts"
@@ -527,6 +529,7 @@ export class RunEngine {
       agentOrder: [],
       logs: [],
       agentCount: 0,
+      agentTotal: total,
       agentDone: 0,
       startedAt: this.startedAt,
       totalTokens: 0,
@@ -594,6 +597,12 @@ export class RunEngine {
   private finish(meta: { name: string; description: string }, status: RunStatus, error?: string, result?: any, rawError?: unknown): void {
     this.state.status = status
     this.state.endedAt = Date.now()
+    // the script is done spawning: slots it never filled were an overestimate.
+    // A failed or stopped run keeps them — they show what never got to run.
+    if (status === "completed") {
+      for (const p of this.state.phases) delete p.agents
+      this.recount()
+    }
     this.state.error = this.state.error ?? error
     if (result !== undefined) {
       this.state.result = truncate(typeof result === "string" ? result : JSON.stringify(result, null, 2), 200_000)
@@ -1426,6 +1435,7 @@ export class RunEngine {
     }
     const agents = Object.values(this.state.agents)
     this.state.agentCount = agents.length
+    this.state.agentTotal = this.state.phases.reduce((n, p) => n + phaseTotal(p), 0)
     this.state.agentDone = agents.filter((a) => isSettled(a)).length
     this.state.totalTokens = agents.reduce((s, a) => s + (a.tokens || 0), 0)
     this.state.totalContextTokens = agents.reduce((s, a) => s + (a.contextTokens || 0), 0)
@@ -1582,9 +1592,9 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-function countAgents(meta: { phases?: any[] }): number {
-  const fromPhases = (meta.phases ?? []).reduce((n, p: any) => n + (Array.isArray(p?.agentIds) ? p.agentIds.length : 0), 0)
-  return fromPhases || (meta.phases?.length ?? 0)
+/** agents meta.phases declares up front (PhaseDef.agents) */
+function countAgents(meta: { phases?: PhaseDef[] }): number {
+  return (meta.phases ?? []).reduce((n, p) => n + phaseTotal({ agents: p.agents, agentIds: [] }), 0)
 }
 
 function safeName(n: string): string {

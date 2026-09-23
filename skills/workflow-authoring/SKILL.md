@@ -24,14 +24,21 @@ export const meta = {
   description: 'Find flaky tests and propose fixes', // one line, shown in the approval dialog
   whenToUse: 'when tests are flaky',                // optional
   phases: [                                          // optional; one entry per phase() call
-    { title: 'Scan', detail: 'grep test logs for retries' },
+    { title: 'Scan', detail: 'grep test logs for retries', agents: ['scan:unit', 'scan:e2e'] },
     { title: 'Fix', detail: 'one agent per flaky test' },
+    { title: 'Report', agents: 1 },
   ],
 }
 ```
 
 - `meta` must be a PURE LITERAL — no variables, function calls, spreads, template strings.
-- Use the SAME phase titles in `meta.phases` as in `phase()` calls.
+- Use the SAME phase titles in `meta.phases` as in `phase()` calls (and `opts.phase`).
+- `agents` — the agents a phase will spawn: a count (`agents: 3`) or their labels
+  (`agents: ['scan:unit', 'scan:e2e']`, same strings as `opts.label`). /workflows lists
+  them as pending from the start and counts them in the run's progress, so the user
+  sees the whole plan instead of only the phases reached so far. Declare it for every
+  phase whose fan-out is fixed; omit it when the count depends on earlier results
+  (one agent per finding) — such a phase grows as its agents spawn.
 - `name` is used for saving (`s` in /workflows) and for invoking saved workflows by name.
 
 ## Script body primitives
