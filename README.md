@@ -216,6 +216,12 @@ return await agent(`Write the final report for these findings: ${JSON.stringify(
 | `args`                       | Whatever the tool call passed as `args`.                                                                                                                             |
 | `budget`                     | `{ total, spent(), remaining() }`. `agent()` throws once `total` is reached.                                                                                         |
 
+`agent()` returns a Promise and must be awaited (directly, or through `parallel()` /
+`pipeline()`). A script is rejected before it starts when an un-awaited agent promise
+is put into a prompt or string (`JSON.stringify`, `${...}`, `+`), since the next agent
+would receive `{}` instead of the result; a promise that is merely never awaited is
+reported as a warning in the run log and in the tool's reply.
+
 Scripts have no filesystem, network or Node APIs. `Date.now()`, `Math.random()`
 and no-arg `new Date()` throw so a resumed run replays deterministically.
 Concurrency is capped at roughly `min(16, cpus - 2)` agents at a time and

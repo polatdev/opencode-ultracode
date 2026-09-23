@@ -49,6 +49,14 @@ export const meta = {
   - `opts.agentType` — opencode agent to run as: `'explore'` (read-only search), `'general'`,
     or any agent from the project's config. Omit for the default agent. Sub-agents never get
     the `workflow` tool, so a script cannot nest workflows.
+  - **`agent()` returns a Promise — ALWAYS `await` it** (or hand it to `parallel()` /
+    `pipeline()`). `const a = agent(...)` without `await` does NOT run agents "in the
+    background and collect later": `a` is a pending Promise, so `if (a)` and
+    `.filter(Boolean)` are always true, `JSON.stringify({ a })` is `{"a":{}}` and
+    `${a}` is `[object Promise]` — the next agent gets empty data and the run still
+    "succeeds". The runtime rejects a script whose un-awaited agent promise reaches a
+    prompt or string, and logs a warning when one is simply never awaited. For fan-out
+    write `const [a, b] = await parallel([() => agent(...), () => agent(...)])`.
 - `parallel(thunks)` → run `Array<() => Promise>` concurrently; BARRIER (awaits all).
   A throwing thunk yields `null` in the result array — the call never rejects.
 - `pipeline(items, stage1, stage2, ...)` → run each item through all stages INDEPENDENTLY,

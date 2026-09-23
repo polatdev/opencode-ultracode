@@ -178,6 +178,44 @@ phase("A")`,
     console.log("  ok: optional properties accepted, undeclared ones rejected")
   }
 
+  // ---- test 1d: un-awaited agent() lint -----------------------------------------
+  console.log("test 1d: parseScript rejects agent() promises that leak into prompts, warns on lost ones")
+  {
+    const wrap = (body: string) => `export const meta = {\n  name: 'x',\n  description: 'd',\n}\n${body}`
+    // the shape that bit a real run: fan-out stored without await, stringified into the verify prompt
+    const leak = wrap(`const a = agent('x', { schema: {} })\nconst b = agent('y')\nlog('research done')\nconst v = await agent('verify ' + JSON.stringify({ a, b }))\nreturn { a, b, v }`)
+    assert.throws(() => parseScript(leak), /line 5: `a` holds an un-awaited agent\(\) promise and is put into a prompt/)
+    assert.throws(() => parseScript(leak), /line 6: `b` holds an un-awaited/)
+    assert.throws(() => parseScript(wrap("const a = agent('x')\nawait agent(`verify ${a}`)")), /`a` holds an un-awaited.*put into a prompt/)
+    assert.throws(() => parseScript(wrap("const a = agent('x')\nawait agent('verify ' + a)")), /`a` holds an un-awaited.*put into a prompt/)
+    // a discarded call is always an error: the run would end without waiting for it
+    assert.throws(() => parseScript(wrap("log('hi')\nagent('x')\nlog('bye')")), /line 6: agent\(\) is called without `await` and its result is discarded/)
+    assert.throws(() => parseScript(wrap("log('hi'); agent('x')")), /result is discarded/)
+    assert.throws(() => parseScript(wrap("if (args)\n  agent('x')")), /result is discarded/)
+    // never read as a promise but not stringified either → warning, run proceeds
+    const warned = parseScript(wrap("const a = agent('x')\nif (a) log('ok')"))
+    assert.equal(warned.warnings.length, 1)
+    assert.match(warned.warnings[0], /line 5: `a` holds an un-awaited agent\(\) promise and is never awaited/)
+    // every legitimate way of consuming the promise passes clean
+    const clean = [
+      "const a = await agent('x')\nlog(a)",
+      "const [a, b] = await parallel([() => agent('x'), () => agent('y')])\nlog(a + b)",
+      "const pa = agent('x')\nconst pb = agent('y')\nconst [a, b] = await Promise.all([pa, pb])\nlog(a + b)",
+      "const p = agent('x')\nlog('started')\nconst r = await p\nlog(r)",
+      "const p = agent('x')\nreturn p",
+      "const p = agent('x')\np.then((r) => log(r))",
+      "const a = await\n  agent('x')\nlog(a)",
+      "await pipeline([1], (x) =>\n  agent('x ' + x), (r) => agent('v ' + r))",
+      // agent( inside strings and comments is text, not a call
+      "const a = await agent('call agent(x) and\\n agent(y)')\n// agent('nope')\n/* agent('nope') */\nlog(`${a} agent(`)",
+    ]
+    for (const body of clean) {
+      const r = parseScript(wrap(body))
+      assert.deepEqual(r.warnings, [], `should be clean: ${body.split("\n")[0]}`)
+    }
+    console.log(`  ok: ${clean.length} clean shapes accepted, leaked/discarded promises rejected with line numbers, lost ones warned`)
+  }
+
   // ---- test 1c: JSON extraction ----------------------------------------------
   console.log("test 1c: extractJson takes the outermost value, repairs common slips, and explains failures")
   {

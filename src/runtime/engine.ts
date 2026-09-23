@@ -540,6 +540,7 @@ export class RunEngine {
     } else {
       this.writeJournal({ type: "run-start", runId: this.runId, name: meta.name, agentEstimate: total, at: this.startedAt })
     }
+    for (const w of parsed.warnings) this.logLine("log", `script warning — ${w}`)
     this.flushNow()
 
     this.heartbeat = setInterval(() => this.markDirty(), 2000)
@@ -1355,7 +1356,7 @@ export class RunEngine {
     this.markDirty()
   }
 
-  private resolveScript(opts: RunOptions): { meta: any; body: string; raw: string } {
+  private resolveScript(opts: RunOptions): { meta: any; body: string; raw: string; warnings: string[] } {
     let script: string | undefined = opts.script
     if (!script && opts.scriptPath) script = readFileSync(opts.scriptPath, "utf8")
     if (!script && opts.name) {

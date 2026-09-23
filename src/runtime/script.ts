@@ -19,6 +19,8 @@ export interface WorkflowMeta {
 export interface ParsedScript {
   meta: WorkflowMeta
   body: string
+  /** lint findings that do not block the run (shown in the run log) */
+  warnings: string[]
 }
 
 const META_RE = /export\s+const\s+meta\s*=\s*/
@@ -39,8 +41,190 @@ export function parseScript(script: string): ParsedScript {
   for (const p of meta.phases ?? []) {
     if (!p.title) throw new Error("each meta.phases entry needs a title")
   }
-  const body = (script.slice(0, start) + " ".repeat(end - start + 1) + script.slice(end + 1)).replace(META_RE, "")
-  return { meta, body }
+  // meta becomes whitespace of the same shape (newlines kept) so line numbers in
+  // lint messages and runtime errors match the file the author is looking at
+  const blankedMeta = script.slice(start, end + 1).replace(/[^\n]/g, " ")
+  const body = (script.slice(0, start) + blankedMeta + script.slice(end + 1)).replace(META_RE, (m) => m.replace(/[^\n]/g, " "))
+  const lint = lintScript(body)
+  if (lint.errors.length) throw new Error(lint.errors.join("\n"))
+  return { meta, body, warnings: lint.warnings }
+}
+
+// --- static lint ----------------------------------------------------------------
+//
+// agent() returns a Promise. A script that stores it without `await` and then
+// reads the variable gets `{}` from JSON.stringify, "[object Promise]" in a
+// template string and `true` from .filter(Boolean) — the run "succeeds" with
+// garbage in the downstream prompts. Models write this often enough that it is
+// worth catching before the first agent starts. Errors block the run; warnings
+// go to the run log.
+
+export interface LintResult {
+  errors: string[]
+  warnings: string[]
+}
+
+const FIX_HINT = "or use parallel([() => agent(...), ...]) / pipeline(...) for fan-out"
+
+export function lintScript(body: string): LintResult {
+  const errors: string[] = []
+  const warnings: string[] = []
+  const code = blankStringsAndComments(body)
+  const lineOf = (offset: number) => code.slice(0, offset).split("\n").length
+
+  // 1) `const x = agent(...)` with no await on the right-hand side
+  const assign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*agent\s*\(/g
+  for (let m = assign.exec(code); m; m = assign.exec(code)) {
+    const name = m[1]
+    const line = lineOf(m.index)
+    const word = new RegExp(`(?<![\\w$.])${escapeRe(name)}(?![\\w$])`)
+    // anything that consumes the promise as a promise counts as intentional
+    const consumed =
+      new RegExp(`\\bawait\\s+${escapeRe(name)}(?![\\w$])`).test(code) ||
+      new RegExp(`\\breturn\\s+${escapeRe(name)}(?![\\w$])`).test(code) ||
+      new RegExp(`(?<![\\w$.])${escapeRe(name)}\\s*\\.\\s*(then|catch|finally)\\s*\\(`).test(code) ||
+      callArgs(code, /\b(?:Promise\s*\.\s*(?:all|allSettled|race|any)|parallel)\s*\(/g).some((a) => word.test(a))
+    if (consumed) continue
+    // used as a value: stringified, concatenated or placed in a template → definitely broken
+    const stringified =
+      callArgs(code, /\bJSON\s*\.\s*stringify\s*\(/g).some((a) => word.test(a)) ||
+      new RegExp(`(\\+\\s*${escapeRe(name)}(?![\\w$])|(?<![\\w$.])${escapeRe(name)}\\s*\\+)`).test(code) ||
+      templateExprs(body).some((e) => word.test(e))
+    const what = `line ${line}: \`${name}\` holds an un-awaited agent() promise`
+    if (stringified) errors.push(`${what} and is put into a prompt or string — the agent would receive "{}" / "[object Promise]" instead of the result. Write \`const ${name} = await agent(...)\`, ${FIX_HINT}.`)
+    else warnings.push(`${what} and is never awaited — its result is lost and \`if (${name})\` / \`.filter(Boolean)\` are always true. Write \`const ${name} = await agent(...)\`, ${FIX_HINT}.`)
+  }
+
+  // 2) bare `agent(...)` statement: result thrown away, run may end before it finishes
+  const bare = /(^|[;{}])\s*agent\s*\(/g
+  for (let m = bare.exec(code); m; m = bare.exec(code)) {
+    const at = m.index + m[0].indexOf("agent")
+    errors.push(`line ${lineOf(at)}: agent() is called without \`await\` and its result is discarded — the script would not wait for it. Write \`await agent(...)\`, ${FIX_HINT}.`)
+  }
+  // a line that starts with agent( after a line ending in an identifier or `)` (ASI)
+  const asi = /([\w$]+|[)\]])[ \t]*\n\s*agent\s*\(/g
+  for (let m = asi.exec(code); m; m = asi.exec(code)) {
+    if (/^(await|return|yield|typeof|void|in|of|case|else|do|throw)$/.test(m[1])) continue
+    const at = m.index + m[0].lastIndexOf("agent")
+    errors.push(`line ${lineOf(at)}: agent() is called without \`await\` and its result is discarded — the script would not wait for it. Write \`await agent(...)\`, ${FIX_HINT}.`)
+  }
+
+  return { errors, warnings }
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/** the argument text of every call matched by `open` (regex must end at the opening paren) */
+function callArgs(code: string, open: RegExp): string[] {
+  const out: string[] = []
+  for (let m = open.exec(code); m; m = open.exec(code)) {
+    const start = m.index + m[0].length
+    let depth = 1
+    let i = start
+    for (; i < code.length && depth > 0; i++) {
+      const c = code[i]
+      if (c === "(" || c === "[" || c === "{") depth++
+      else if (c === ")" || c === "]" || c === "}") depth--
+    }
+    out.push(code.slice(start, i - 1))
+  }
+  return out
+}
+
+/** the code inside every `${...}` of every template literal (strings are otherwise blanked) */
+function templateExprs(src: string): string[] {
+  const out: string[] = []
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i)
+      i = nl === -1 ? src.length : nl
+    } else if (c === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2)
+      i = close === -1 ? src.length : close + 2
+    } else if (c === '"' || c === "'") {
+      i = skipQuoted(src, i)
+    } else if (c === "`") {
+      i++
+      while (i < src.length && src[i] !== "`") {
+        if (src[i] === "\\") i += 2
+        else if (src[i] === "$" && src[i + 1] === "{") {
+          const start = i + 2
+          let depth = 1
+          i = start
+          while (i < src.length && depth > 0) {
+            if (src[i] === "{") depth++
+            else if (src[i] === "}") depth--
+            i++
+          }
+          out.push(src.slice(start, i - 1))
+        } else i++
+      }
+      i++
+    } else i++
+  }
+  return out
+}
+
+function skipQuoted(src: string, i: number): number {
+  const q = src[i]
+  i++
+  while (i < src.length && src[i] !== q && src[i] !== "\n") {
+    if (src[i] === "\\") i++
+    i++
+  }
+  return i + 1
+}
+
+/** same length as the input (line numbers survive); string contents and comments become spaces */
+function blankStringsAndComments(src: string): string {
+  const out = src.split("")
+  const blank = (from: number, to: number) => {
+    for (let k = from; k < to && k < out.length; k++) if (out[k] !== "\n") out[k] = " "
+  }
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i)
+      const end = nl === -1 ? src.length : nl
+      blank(i, end)
+      i = end
+    } else if (c === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2)
+      const end = close === -1 ? src.length : close + 2
+      blank(i, end)
+      i = end
+    } else if (c === '"' || c === "'") {
+      const end = skipQuoted(src, i)
+      blank(i + 1, end - 1)
+      i = end
+    } else if (c === "`") {
+      // blank the literal text but keep `${...}` expressions as code
+      i++
+      let textStart = i
+      while (i < src.length && src[i] !== "`") {
+        if (src[i] === "\\") i += 2
+        else if (src[i] === "$" && src[i + 1] === "{") {
+          blank(textStart, i)
+          i += 2
+          let depth = 1
+          while (i < src.length && depth > 0) {
+            if (src[i] === "{") depth++
+            else if (src[i] === "}") depth--
+            i++
+          }
+          textStart = i
+        } else i++
+      }
+      blank(textStart, i)
+      i++
+    } else i++
+  }
+  return out.join("")
 }
 
 // --- meta literal parser ------------------------------------------------------

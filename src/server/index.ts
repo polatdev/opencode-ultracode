@@ -136,6 +136,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
     name: string
     description: string
     phases: string[]
+    warnings: string[]
   } => {
       let raw = args.script
     if (!raw && args.scriptPath) {
@@ -156,6 +157,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
       name: parsed.meta.name,
       description: parsed.meta.description,
       phases: (parsed.meta.phases ?? []).map((p) => p.title),
+      warnings: parsed.warnings,
     }
   }
 
@@ -304,7 +306,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
       if (!args.script && !args.scriptPath && !args.name)
         return { title: "workflow: missing input", output: "Provide one of: script (inline), scriptPath, name (saved workflow), or resumeRunId." }
 
-      let plan: { name: string; description: string; phases: string[] }
+      let plan: { name: string; description: string; phases: string[]; warnings: string[] }
       try {
         plan = preview(args)
       } catch (e: any) {
@@ -359,7 +361,9 @@ export default async (input: PluginInput): Promise<Hooks> => {
 
       return {
         title: `workflow: ${plan.name} started`,
-        output: `Workflow "${plan.name}" is now running (runId ${runId}). Phases: ${plan.phases.join(" → ") || "auto"}. The user can watch progress, pause, or stop it in /workflows. A result turn will arrive automatically when the run finishes — do not poll.`,
+        output:
+          `Workflow "${plan.name}" is now running (runId ${runId}). Phases: ${plan.phases.join(" → ") || "auto"}. The user can watch progress, pause, or stop it in /workflows. A result turn will arrive automatically when the run finishes — do not poll.` +
+          (plan.warnings.length ? `\n\nScript warnings (the run started anyway; fix these before running it again):\n${plan.warnings.map((w) => `- ${w}`).join("\n")}` : ""),
         metadata: { runId },
       }
     },
