@@ -136,8 +136,13 @@ decide in `/workflows`:
 
 You can also act on a healthy agent: `P` pauses just that agent (its session
 is kept) and resumes it, `X` stops it, and `R` on a running agent interrupts it
-and continues it with your note when it is heading the wrong way. The run-level
-`p`/`x` keys are unchanged.
+and continues it with your note when it is heading the wrong way.
+
+The run-level `p` works the same way for the whole run: every running agent is
+interrupted (no more tokens are spent), its session is kept, and queued agents
+stay queued. `p` again resumes: the interrupted agents continue in their own
+sessions from where they were, and agents you paused by hand with `P` stay
+paused until you resume them yourself.
 
 Automatic retries still happen first (a structured-output agent gets two
 attempts); every retry is a follow-up in the same session. To restore the old

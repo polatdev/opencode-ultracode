@@ -231,6 +231,11 @@ export class RunEngine {
   private stoppedAgents = new Set<string>()
   /** agents the user paused individually (P): abort, keep the session, wait for a decision */
   private pausedAgents = new Set<string>()
+  /**
+   * the subset of pausedAgents that a run-level pause interrupted: a run-level
+   * resume releases exactly these, never an agent the user paused by hand
+   */
+  private runPausedAgents = new Set<string>()
   /** retry / skip decisions waiting to be consumed by the agent's loop */
   private decisions = new Map<string, Decision>()
   /** token/cost totals an agent brought along from its earlier run (resume continues its session) */
@@ -735,17 +740,13 @@ export class RunEngine {
       const maxAuto = opts.schema ? 2 : 1
       let autoAttempts = 0
       for (;;) {
-        // a decision that arrived while the agent was between prompts
-        const early = this.decisions.get(id)
-        if (this.stoppedAgents.has(id) || early?.kind === "skip") {
+        if (this.stoppedAgents.has(id)) {
           this.decisions.delete(id)
           return this.cancel(agent, "stopped by user")
         }
-        if (early?.kind === "retry") {
-          this.decisions.delete(id)
-          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: false }
-          if (early.note) agent.retryNote = early.note
-        }
+        // paused (P, or a run-level pause): wait for the decision. It is checked
+        // before a loose decision so a resume that already arrived is consumed
+        // by the hold itself instead of being eaten here and then waited for.
         if (this.pausedAgents.has(id)) {
           const d = await this.holdForDecision(agent, "paused")
           if (d.kind === "skip") return this.cancel(agent, "stopped by user")
@@ -753,6 +754,17 @@ export class RunEngine {
           if (d.note) agent.retryNote = d.note
           agent.status = "running"
           this.markDirty()
+        }
+        // a decision that arrived while the agent was between prompts
+        const early = this.decisions.get(id)
+        if (early?.kind === "skip") {
+          this.decisions.delete(id)
+          return this.cancel(agent, "stopped by user")
+        }
+        if (early?.kind === "retry") {
+          this.decisions.delete(id)
+          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: false }
+          if (early.note) agent.retryNote = early.note
         }
 
         agent.attempts = (agent.attempts ?? 0) + 1
@@ -774,7 +786,13 @@ export class RunEngine {
 
         // interrupted on purpose (P / X / R while it was running)?
         if (this.stoppedAgents.has(id)) return this.cancel(agent, "stopped by user")
-        if (this.pausedAgents.has(id) || this.decisions.has(id)) continue
+        if (this.pausedAgents.has(id) && !info.error && !this.decisions.has(id)) {
+          // the answer came back complete just as the pause landed (likely when
+          // a run-level pause interrupts many agents at once): keep it instead
+          // of asking the agent to continue work it has already finished
+          this.pausedAgents.delete(id)
+          this.runPausedAgents.delete(id)
+        } else if (this.pausedAgents.has(id) || this.decisions.has(id)) continue
 
         let failure: string | undefined
         if (info.error) {
@@ -842,6 +860,7 @@ export class RunEngine {
       this.releaseSem()
       this.stoppedAgents.delete(id)
       this.pausedAgents.delete(id)
+      this.runPausedAgents.delete(id)
       this.decisions.delete(id)
     }
   }
@@ -886,7 +905,18 @@ export class RunEngine {
     }
     agent.held = true
     this.recount()
-    this.logLine("log", why === "failed" ? `${agent.label} failed — R retries in its session, X skips` : `${agent.label} paused — P resumes, R retries with a note, X stops`)
+    // a run-level resume may already have queued the decision (the abort was
+    // still in flight); then the agent is not actually going to wait — say nothing
+    if (!this.decisions.has(agent.id)) {
+      this.logLine(
+        "log",
+        why === "failed"
+          ? `${agent.label} failed — R retries in its session, X skips`
+          : this.runPausedAgents.has(agent.id)
+            ? `${agent.label} paused with the run — p resumes`
+            : `${agent.label} paused — P resumes, R retries with a note, X stops`,
+      )
+    }
     this.releaseSem()
     let d: Decision | undefined
     try {
@@ -1052,13 +1082,15 @@ export class RunEngine {
     if (wantPause && !this.paused && !this.stopRequested) {
       this.paused = true
       this.state.status = "paused"
-      this.logLine("log", "paused by user")
+      const n = this.pauseRunningAgents()
+      this.logLine("log", n ? `paused by user — ${n} running agent${n === 1 ? "" : "s"} interrupted, sessions kept` : "paused by user")
       this.markDirty()
     }
     if (wantResume && this.paused) {
       this.paused = false
       if (this.state.status === "paused") this.state.status = "running"
-      this.logLine("log", "resumed by user")
+      const n = this.resumeRunPausedAgents()
+      this.logLine("log", n ? `resumed by user — ${n} agent${n === 1 ? "" : "s"} continue in their sessions` : "resumed by user")
       this.markDirty()
     }
     if (wantStop && !this.stopRequested) {
@@ -1124,6 +1156,37 @@ export class RunEngine {
         this.logLine("log", `unknown agent action "${action}"`)
     }
     this.markDirty()
+  }
+
+  /**
+   * Run-level pause: interrupt every running agent the way P does (abort the
+   * generation, keep the session, hold) and remember which ones, so the run-level
+   * resume releases exactly those. Queued agents are held by waitIfPaused();
+   * agents the user paused by hand are left to their own P.
+   */
+  private pauseRunningAgents(): number {
+    let n = 0
+    for (const a of Object.values(this.state.agents)) {
+      if (a.status !== "running" || this.pausedAgents.has(a.id)) continue
+      this.pausedAgents.add(a.id)
+      this.runPausedAgents.add(a.id)
+      this.abortAgent(a)
+      n++
+    }
+    return n
+  }
+
+  /** Run-level resume: every agent still held by the run-level pause continues in its session. */
+  private resumeRunPausedAgents(): number {
+    let n = 0
+    for (const id of this.runPausedAgents) {
+      // no longer in pausedAgents → it finished, was skipped (X) or was resumed by hand meanwhile
+      if (!this.pausedAgents.has(id) || !this.state.agents[id]) continue
+      this.decisions.set(id, { kind: "retry" })
+      n++
+    }
+    this.runPausedAgents.clear()
+    return n
   }
 
   private abortAgent(a: AgentState): void {

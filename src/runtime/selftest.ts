@@ -734,6 +734,97 @@ return out
     console.log(`  ok: start order = ${starts.map((t) => t.replace("review ", "r:").replace("verify ", "v:")).join(" ")}`)
   }
 
+  // ---- test 12: run-level pause interrupts running agents; resume continues them ----
+  console.log("test 12: run-level p interrupts every running agent (session kept); p again continues them, hand-paused agents stay paused")
+  {
+    const S12 = `
+export const meta = { name: "t12", description: "run pause", phases: [{ title: "A" }] }
+phase("A")
+const [a, b, c] = await parallel([
+  () => agent("slow task one", { label: "slow1" }),
+  () => agent("slow task two", { label: "slow2" }),
+  () => agent("queued task", { label: "queued" }),
+])
+return { a, b, c }
+`
+    const prompts: Array<{ session: string; text: string }> = []
+    const pendingByLabel = new Map<string, (v: any) => void>()
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t12_${String(args.body?.title).split("/").pop()}` }
+        },
+        prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          prompts.push({ session: args.path.id, text })
+          const label = String(args.path.id).split("_").pop()!
+          if (/^slow/.test(label) && !/follow-up/.test(text)) {
+            // first prompt of a slow agent: generation runs until abort()
+            return new Promise((res) => pendingByLabel.set(label, res))
+          }
+          return Promise.resolve({ info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id}` }] })
+        },
+        async abort(args: any) {
+          const label = String(args.path.id).split("_").pop()!
+          pendingByLabel.get(label)?.({ info: { ...assistantMsg(args.path.id), error: { name: "MessageAbortedError", data: { message: "aborted" } } }, parts: [] })
+          pendingByLabel.delete(label)
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    // concurrency 2: slow1 + slow2 run, "queued" waits for a slot
+    const engine = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set(), concurrency: 2 }, rid)
+    const done = engine.run({ script: S12 })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const byLabel = (s: any, label: string) => Object.values(s.agents).find((a: any) => a.label === label) as any
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    await waitFor((s) => byLabel(s, "slow1")?.status === "running" && byLabel(s, "slow2")?.status === "running" && byLabel(s, "queued")?.status === "queued", "two running, one queued")
+
+    // hand-pause slow2 first: the run-level resume must NOT release it
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "pause", agentId: byLabel(stateOf(), "slow2").id, at: 1 }))
+    await waitFor((s) => byLabel(s, "slow2").status === "paused", "slow2 hand-paused")
+    // slow2 gave its slot back → "queued" starts and finishes at once
+    await waitFor((s) => byLabel(s, "queued").status === "completed", "queued ran in the freed slot")
+
+    // run-level pause: slow1 (running) is interrupted, its session kept
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "pause", at: 1 }))
+    const s1 = await waitFor((s) => s.status === "paused" && byLabel(s, "slow1").status === "paused", "run paused, slow1 interrupted")
+    assert.equal(byLabel(s1, "slow1").held, true)
+    assert.equal(byLabel(s1, "slow2").status, "paused")
+    assert.ok(s1.logs.some((l: any) => /^paused by user — 1 running agent interrupted/.test(l.message)), "log names the interrupted agent count")
+    const slow1Session = byLabel(s1, "slow1").sessionId
+    assert.equal(prompts.filter((p) => p.session === slow1Session).length, 1, "no new prompt while paused")
+
+    // run-level resume: slow1 continues in its session; slow2 stays hand-paused
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "resume", at: 1 }))
+    const s2 = await waitFor((s) => byLabel(s, "slow1").status === "completed", "slow1 completed after run resume")
+    assert.equal(s2.status, "running")
+    assert.equal(byLabel(s2, "slow2").status, "paused", "hand-paused agent is not released by the run-level resume")
+    const slow1Prompts = prompts.filter((p) => p.session === slow1Session)
+    assert.equal(slow1Prompts.length, 2, "resume = one follow-up in the same session")
+    assert.ok(/you were paused by the user/.test(slow1Prompts[1].text) && !/--- TASK ---/.test(slow1Prompts[1].text), slow1Prompts[1].text)
+
+    // release slow2 by hand → the run completes
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "resume", agentId: byLabel(s2, "slow2").id, at: 1 }))
+    const r12 = await done
+    assert.equal(r12.status, "completed", `run should complete, error=${r12.error}`)
+    const out = JSON.parse(r12.result!)
+    assert.equal(out.a, `done ${slow1Session}`)
+    assert.equal(out.b, `done ${byLabel(s2, "slow2").sessionId}`)
+    assert.equal(out.c, `done ${byLabel(s2, "queued").sessionId}`)
+    assert.equal(prompts.length, 5, "slow1 ×2, slow2 ×2, queued ×1")
+    console.log("  ok: run pause interrupted the running agent, resume continued it in its session, hand-paused agent untouched")
+  }
+
 console.log(`\nALL TESTS PASSED (${Date.now() - t0}ms total, tmp=${tmp})`)
 }
 

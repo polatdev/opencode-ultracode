@@ -199,10 +199,10 @@ export const plugin: TuiPluginModule = {
         api.ui.toast({ variant: "info", message: `Resume requested for ${run.name} — completed agents replay, the rest run again` })
       } else if (run.status === "running") {
         store.control(run.runId, "pause")
-        api.ui.toast({ variant: "info", message: `Pausing ${run.name}…` })
+        api.ui.toast({ variant: "info", message: `Pausing ${run.name}… running agents are interrupted, their sessions are kept` })
       } else if (run.status === "paused") {
         store.control(run.runId, "resume")
-        api.ui.toast({ variant: "info", message: `Resuming ${run.name}…` })
+        api.ui.toast({ variant: "info", message: `Resuming ${run.name}… interrupted agents continue in their sessions` })
       } else {
         api.ui.toast({ variant: "info", message: `${run.name} is not running` })
       }
@@ -1164,7 +1164,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
     const paused = held().length - failed
     const parts: string[] = []
     if (failed) parts.push(`${failed} failed — R retries · X skips`)
-    if (paused) parts.push(`${paused} paused — P resumes`)
+    if (paused) parts.push(run.status === "paused" ? `${paused} paused with the run — p resumes` : `${paused} paused — P resumes`)
     return parts.join("   ")
   }
 
