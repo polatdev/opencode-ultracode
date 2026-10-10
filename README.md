@@ -295,7 +295,12 @@ the engine.
 npm install
 npm run typecheck      # tsc --noEmit
 npm run test:runtime   # engine self-test against a mock opencode client
+npm run build          # compile the TUI plugin to dist/ (runs on prepublish)
 ```
+
+The npm package's `./tui` entry is `dist/tui/index.js`, not the `.tsx` source:
+opencode only applies the Solid JSX transform to files outside `node_modules`,
+so an installed plugin must ship JSX that is already compiled.
 
 ```
 src/
@@ -307,6 +312,7 @@ src/
   tui/store.ts       state.json polling and fine-grained merge
   tui/requests.ts    pending permission / question tracking for sub-agents
   shared/            types and formatting shared by both plugins
+scripts/build.mjs    compiles src/tui + src/shared to dist/ with babel-preset-solid
 skills/workflow-authoring/SKILL.md
 ```
 

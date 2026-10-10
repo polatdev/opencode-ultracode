@@ -1,6 +1,6 @@
 {
   "name": "opencode-ultracode",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Workflow orchestration for opencode: model-authored scripts, parallel sub-agent fleet, live TUI progress view",
   "type": "module",
   "license": "MIT",
@@ -23,10 +23,11 @@
   ],
   "exports": {
     "./server": "./src/server/index.ts",
-    "./tui": "./src/tui/index.tsx"
+    "./tui": "./dist/tui/index.js"
   },
   "files": [
     "src",
+    "dist",
     "skills",
     "README.md",
     "LICENSE"
@@ -40,7 +41,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test:runtime": "node src/runtime/selftest.ts",
-    "prepublishOnly": "npm run typecheck && npm run test:runtime"
+    "build": "node scripts/build.mjs",
+    "prepublishOnly": "npm run typecheck && npm run test:runtime && npm run build"
   },
   "dependencies": {
     "@opencode-ai/plugin": "^1.15.13"
@@ -55,6 +57,9 @@
     "@opentui/keymap": "^0.5.11",
     "@opentui/solid": "^0.5.11",
     "solid-js": "^1.9.0",
-    "zod": "^4.1.8"
+    "zod": "^4.1.8",
+    "@babel/core": "^7.28.0",
+    "@babel/preset-typescript": "^7.27.1",
+    "babel-preset-solid": "^1.9.12"
   }
 }
