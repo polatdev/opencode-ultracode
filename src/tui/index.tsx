@@ -354,6 +354,103 @@ export const plugin: TuiPluginModule = {
       ))
     }
 
+    // --- model switch (m one agent · M whole run) ---------------------------------
+
+    /** every model opencode can run, "provider/model" with its display names; empty when the listing fails */
+    const listModels = async (): Promise<Array<{ value: string; model: string; provider: string }>> => {
+      try {
+        const res: any = await api.client.config.providers()
+        const providers: any[] = res?.data?.providers ?? res?.providers ?? []
+        const out: Array<{ value: string; model: string; provider: string }> = []
+        for (const p of providers) {
+          for (const [id, m] of Object.entries<any>(p?.models ?? {})) out.push({ value: `${p.id}/${id}`, model: m?.name || id, provider: p?.name || p.id })
+        }
+        return out
+      } catch {
+        return []
+      }
+    }
+
+    /** choose a model from the list (type to filter); a free-text prompt when the list cannot be read */
+    const pickModel = (title: string, current: string | undefined, onPick: (model: string) => void) => {
+      listModels().then((models) => {
+        if (api.ui.dialog.open) return
+        if (!models.length) {
+          api.ui.dialog.replace(() => (
+            <api.ui.DialogPrompt
+              title={title}
+              placeholder="provider/model, e.g. anthropic/claude-haiku-4-5 (could not list models)"
+              onConfirm={(v) => {
+                api.ui.dialog.clear()
+                if (v.trim()) onPick(v.trim())
+              }}
+              onCancel={() => api.ui.dialog.clear()}
+            />
+          ))
+          return
+        }
+        // the current model first, so ⏎ on an untouched dialog changes nothing
+        const options = models
+          .map((m) => ({ title: m.value === current ? `${m.model} (current)` : m.model, value: m.value, description: m.value, category: m.provider }))
+          .sort((a, b) => (a.value === current ? -1 : b.value === current ? 1 : 0))
+        api.ui.dialog.replace(() => (
+          <api.ui.DialogSelect
+            title={title}
+            placeholder="type to filter models"
+            options={options}
+            current={current}
+            onSelect={(o) => {
+              api.ui.dialog.clear()
+              if (o.value !== current) onPick(String(o.value))
+            }}
+          />
+        ))
+      })
+    }
+
+    /** m: switch the selected agent to another model; it continues in its session with it */
+    const doAgentModel = () => {
+      const hit = targetAgent()
+      if (!hit) return
+      const { run, agent } = hit
+      if (agent.status === "completed" || ((agent.status === "failed" || agent.status === "cancelled") && !agent.held && engineLive(run))) {
+        api.ui.toast({ variant: "info", message: `${agent.label} is over (${agent.status}) — S redoes it from scratch${engineLive(run) ? " after the run ends" : ""}` })
+        return
+      }
+      const what = agent.status === "running" ? "interrupt and continue on" : agent.held ? (agent.status === "paused" ? "resume on" : "retry on") : engineLive(run) ? "start on" : "resume the run and continue on"
+      pickModel(`${what} · ${clip(agent.label, 36)}`, agent.model, (model) => {
+        store.control(run.runId, "model", { agentId: agent.id, model })
+        api.ui.toast({
+          variant: "info",
+          message: engineLive(run)
+            ? `${agent.label}: switching to ${shortModel(model)} — continues in its own session`
+            : `Resume requested for ${run.name} — ${agent.label} continues on ${shortModel(model)}, completed agents replay`,
+          duration: 6000,
+        })
+      })
+    }
+
+    /** M: move the whole run to another model — every unfinished agent switches, every later one starts on it */
+    const doRunModel = () => {
+      const run = activeRun()
+      if (!run) return
+      if (!engineLive(run) && run.status === "completed") {
+        api.ui.toast({ variant: "info", message: `${run.name} completed — S or R on an agent redoes it` })
+        return
+      }
+      const left = run.agentOrder.filter((id) => !isSettled(run.agents[id])).length
+      pickModel(`model for the whole run · ${clip(run.name, 30)}`, run.modelOverride, (model) => {
+        store.control(run.runId, "model", { model })
+        api.ui.toast({
+          variant: "warning",
+          message: engineLive(run)
+            ? `${run.name}: ${left} unfinished agent${left === 1 ? "" : "s"} switch to ${shortModel(model)}; every agent still to come starts on it`
+            : `Resume requested for ${run.name} — every agent that still has to run uses ${shortModel(model)}, completed agents replay`,
+          duration: 7000,
+        })
+      })
+    }
+
     /** P: pause a running agent (session kept) or resume a paused one */
     const doAgentPause = () => {
       const hit = targetAgent()
@@ -600,6 +697,8 @@ export const plugin: TuiPluginModule = {
         { name: "wf.agent.message", run: () => doAgentMessage() },
         { name: "wf.agent.pause", run: () => doAgentPause() },
         { name: "wf.agent.stop", run: () => doAgentStop() },
+        { name: "wf.agent.model", run: () => doAgentModel() },
+        { name: "wf.run.model", run: () => doRunModel() },
         // agent
         { name: "wf.agent.prev", run: () => stepAgent(-1) },
         { name: "wf.agent.next", run: () => stepAgent(1) },
@@ -665,6 +764,8 @@ export const plugin: TuiPluginModule = {
         { key: "shift+p", cmd: "wf.agent.pause" },
         { key: "shift+x", cmd: "wf.agent.stop" },
         { key: "t", cmd: "wf.agent.message" },
+        { key: "m", cmd: "wf.agent.model" },
+        { key: "shift+m", cmd: "wf.run.model" },
         { key: "!", cmd: "wf.waiting" },
         { key: "escape", cmd: "wf.run.back" },
       ],
@@ -689,6 +790,8 @@ export const plugin: TuiPluginModule = {
         { key: "shift+p", cmd: "wf.agent.pause" },
         { key: "shift+x", cmd: "wf.agent.stop" },
         { key: "t", cmd: "wf.agent.message" },
+        { key: "m", cmd: "wf.agent.model" },
+        { key: "shift+m", cmd: "wf.run.model" },
         { key: "enter", cmd: "wf.agent.respond" },
         { key: "!", cmd: "wf.waiting" },
         { key: "escape", cmd: "wf.agent.back" },
@@ -1036,7 +1139,9 @@ function modelsOf(run: RunState): string {
     const m = run.agents[id]?.model
     if (m) seen.add(shortModel(m))
   }
-  return [...seen].join(", ")
+  const list = [...seen].join(", ")
+  // M: everything still to run goes to this model
+  return run.modelOverride && isLive(run.status) ? `${list} → ${shortModel(run.modelOverride)}` : list
 }
 
 // =============================================================================
@@ -1518,7 +1623,7 @@ function RunView(props: ScreenProps & { run: RunState; pane: () => Pane }) {
             ["x", "stop"],
             ["p", pauseLabel(store, run)],
             ["s", "save"],
-            ...(props.pane() === "agents" ? ([["t", "message agent"], ["R", "retry agent"], ["S", "restart agent"], ["P", "pause agent"], ["X", "stop agent"]] as Array<[string, string]>) : []),
+            ...(props.pane() === "agents" ? ([["t", "message agent"], ["m", "model"], ["R", "retry agent"], ["S", "restart agent"], ["P", "pause agent"], ["X", "stop agent"]] as Array<[string, string]>) : [["M", "model for run"]] as Array<[string, string]>),
             ...(waiting().length ? ([["!", "answer permission"]] as Array<[string, string]>) : []),
             ["esc", "back"],
           ]}
@@ -1582,7 +1687,10 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
           <text style={{ fg: t().textMuted }}>phase </text>
           <text style={{ fg: t().text }}>{clip(a.phase || "—", 24)}</text>
           <text style={{ fg: t().textMuted }}>{`  ·  agent ${pos()}  ·  model `}</text>
-          <text style={{ fg: t().text }}>{clip(a.model || "default", 40)}</text>
+          <text style={{ fg: a.modelOverride ? t().accent : t().text }}>{clip(a.model || "default", 40)}</text>
+          <Show when={a.modelOverride}>
+            <text style={{ fg: t().textMuted }}> (switched)</text>
+          </Show>
           <text style={{ flexGrow: 1 }} />
           <text style={{ fg: tone(statusTone(shown())), attributes: BOLD }}>{shown() === "waiting" ? "NEEDS PERMISSION" : statusLabel(a.status).toUpperCase()}</text>
         </box>
@@ -1716,6 +1824,7 @@ function AgentView(props: ScreenProps & { run: RunState; agent: AgentState; scro
             ["e", store.expandActivity() ? "hide previews" : "show previews"],
             ["p", store.fullPrompt() ? "collapse" : "expand text"],
             ["t", "message"],
+            ["m", "model"],
             ["R", a.status === "running" ? "steer" : "retry"],
             ["S", "restart fresh"],
             ["P", a.status === "paused" ? "resume" : "pause"],

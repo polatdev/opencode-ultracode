@@ -32,7 +32,7 @@ const TOOL_DESCRIPTION = `Run a multi-agent workflow: parallel sub-agents over p
 Args: one of \`script\` (inline JS workflow, must start with \`export const meta = { name, description, phases? }\`; give each phase with a fixed fan-out its \`agents\` count so the user sees every agent as pending from the start), \`scriptPath\` (file), or \`name\` (saved workflow in .opencode/workflows/). Optional \`args\` passed to the script.
 The run starts in the background after the user approves the plan; a result turn is delivered when it finishes. The user can watch progress in /workflows (phases, per-agent model/tokens/time, stop/pause, and per-agent retry/restart/pause/stop).
 A failed agent does not hand null to the script right away: the script waits while the user retries it in the same session (R, with a note), starts it over in a fresh session (S) or skips it (X).
-\`resumeRunId\`: restart a run that was stopped or whose engine died (opencode exited while it ran). Completed agents replay from the journal; unfinished agents continue in their own sessions. With \`retryAgentId\` (+ \`retryNote\`) one failed agent of a stopped OR completed run is retried in its session and the script re-executes with its new result; with \`retryFresh: true\` that agent (even a completed one) starts over in a fresh session instead. The user can also do this with \`p\` / \`R\` / \`S\` in /workflows.
+\`resumeRunId\`: restart a run that was stopped or whose engine died (opencode exited while it ran). Completed agents replay from the journal; unfinished agents continue in their own sessions. With \`retryAgentId\` (+ \`retryNote\`) one failed agent of a stopped OR completed run is retried in its session and the script re-executes with its new result; with \`retryFresh: true\` that agent (even a completed one) starts over in a fresh session instead; \`retryModel\` switches that agent to another model for it. \`resumeModel\` moves every agent that still has to run to another model (e.g. after a provider rate limit). The user can also do this with \`p\` / \`R\` / \`S\` / \`m\` / \`M\` in /workflows.
 Use for: audits, multi-file migrations, code review across many files, research sweeps, anything parallelizable or needing independent verification.
 Authoring guide: the workflow-authoring skill (bundled with this plugin; load it first) documents agent()/parallel()/pipeline()/phase()/log(), schema-validated structured output, and quality patterns.`
 
@@ -190,13 +190,22 @@ export default async (input: PluginInput): Promise<Hooks> => {
    */
   const resumeRun = async (
     runId: string,
-    opts: { runsRoot: string; notifySessionID?: string; retryNotes?: Record<string, string>; restartAgents?: string[] },
+    opts: {
+      runsRoot: string
+      notifySessionID?: string
+      retryNotes?: Record<string, string>
+      restartAgents?: string[]
+      /** agents (by id) that continue / start over on another model */
+      retryModels?: Record<string, string>
+      /** every agent that still has to run uses this model */
+      modelOverride?: string
+    },
   ): Promise<{ ok: true; name: string; replayable: number; continuable: number } | { ok: false; reason: string }> => {
     if (active.has(runId)) return { ok: false, reason: "run is already live in this opencode" }
     const prior = loadPriorRun(opts.runsRoot, runId)
     if (!prior) return { ok: false, reason: "no state.json/script.js for that run" }
     const restarting = new Set(opts.restartAgents ?? [])
-    const retrying = [...new Set([...Object.keys(opts.retryNotes ?? {}), ...restarting])]
+    const retrying = [...new Set([...Object.keys(opts.retryNotes ?? {}), ...Object.keys(opts.retryModels ?? {}), ...restarting])]
     for (const id of retrying) {
       const a = prior.state.agents[id]
       if (!a) return { ok: false, reason: `no agent ${id} in that run` }
@@ -230,7 +239,7 @@ export default async (input: PluginInput): Promise<Hooks> => {
     const continuable = [...prior.continuable.values()].reduce((n, l) => n + l.length, 0)
     log("info", `resuming workflow run ${runId} (${prior.replayable} agents replay, ${continuable} continue their session)`)
     engine
-      .run({ resume: prior, retryNotes: opts.retryNotes, restartAgents: opts.restartAgents })
+      .run({ resume: prior, retryNotes: opts.retryNotes, restartAgents: opts.restartAgents, retryModels: opts.retryModels, modelOverride: opts.modelOverride })
       .then((res) => {
         active.delete(runId)
         for (const [sid, rid] of childSessionRun) if (rid === runId) childSessionRun.delete(sid)
@@ -247,8 +256,9 @@ export default async (input: PluginInput): Promise<Hooks> => {
   // The TUI can only write files. A live engine consumes its own control.json;
   // a control file next to a run with NO engine in this process is a request
   // aimed at us: "resume" restarts the run, "retry" of one agent restarts the
-  // run and continues that agent with the user's note; anything else is stale
-  // and dropped.
+  // run and continues that agent with the user's note, "model" restarts it with
+  // that agent (or every unfinished agent) on another model; anything else is
+  // stale and dropped.
   const pollOrphanControls = () => {
     let names: string[]
     const root = runsRootHere()
@@ -271,12 +281,20 @@ export default async (input: PluginInput): Promise<Hooks> => {
         rmSync(cp, { force: true })
       } catch {}
       const agentId = typeof ctl?.agentId === "string" && ctl.agentId ? ctl.agentId : undefined
+      const model = typeof ctl?.model === "string" && ctl.model.trim() ? ctl.model.trim() : undefined
+      const wantModel = ctl?.action === "model" && !!model
       const wantRestart = agentId && ctl?.action === "restart"
-      const wantRetry = agentId && (ctl?.action === "retry" || ctl?.action === "resume" || wantRestart)
-      const wantResume = !agentId && (ctl?.action === "resume" || ctl?.resume === true)
+      const wantRetry = agentId && (ctl?.action === "retry" || ctl?.action === "resume" || wantRestart || wantModel)
+      const wantResume = !agentId && (ctl?.action === "resume" || ctl?.resume === true || wantModel)
       if (!wantRetry && !wantResume) continue
       const note = typeof ctl?.note === "string" ? ctl.note.trim() : ""
-      resumeRun(runId, { runsRoot: root, retryNotes: wantRetry ? { [agentId]: note } : undefined, restartAgents: wantRestart ? [agentId] : undefined })
+      resumeRun(runId, {
+        runsRoot: root,
+        retryNotes: wantRetry ? { [agentId]: note } : undefined,
+        restartAgents: wantRestart ? [agentId] : undefined,
+        retryModels: wantRetry && wantModel ? { [agentId]: model } : undefined,
+        modelOverride: !agentId && wantModel ? model : undefined,
+      })
         .then((r) => {
           if (!r.ok) log("warn", `cannot resume ${runId}: ${r.reason}`)
         })
@@ -296,6 +314,8 @@ export default async (input: PluginInput): Promise<Hooks> => {
       retryAgentId: tool.schema.string().optional().describe("With resumeRunId: the id (e.g. ag-002) of a failed/cancelled agent to retry; it continues in its own session with retryNote appended. Also works on a completed run."),
       retryNote: tool.schema.string().optional().describe("With retryAgentId: a note for the agent about what to fix or do differently"),
       retryFresh: tool.schema.boolean().optional().describe("With retryAgentId: start that agent over in a fresh session (the full task again, plus retryNote) instead of continuing its old session; also allowed on a completed agent"),
+      retryModel: tool.schema.string().optional().describe("With retryAgentId: the model that agent continues (or starts over) on, e.g. 'anthropic/claude-haiku-4-5' — for when its previous model hit a rate limit"),
+      resumeModel: tool.schema.string().optional().describe("With resumeRunId: every agent that still has to run uses this model instead of the script's choice (agents that already completed replay as they are)"),
     },
     execute: async (args, ctx) => {
       if (args.resumeRunId) {
@@ -304,11 +324,13 @@ export default async (input: PluginInput): Promise<Hooks> => {
           notifySessionID: ctx.sessionID,
           retryNotes: args.retryAgentId ? { [args.retryAgentId]: args.retryNote ?? "" } : undefined,
           restartAgents: args.retryAgentId && args.retryFresh ? [args.retryAgentId] : undefined,
+          retryModels: args.retryAgentId && args.retryModel ? { [args.retryAgentId]: args.retryModel } : undefined,
+          modelOverride: args.resumeModel,
         })
         if (!r.ok) return { title: "workflow: cannot resume", output: `Run ${args.resumeRunId} cannot be resumed: ${r.reason}` }
         return {
           title: `workflow: ${r.name} resumed`,
-          output: `Workflow "${r.name}" resumed (runId ${args.resumeRunId}); ${r.replayable} completed agent(s) replay from the journal, ${r.continuable} unfinished agent(s) continue in their own session${args.retryAgentId ? (args.retryFresh ? ` (${args.retryAgentId} starts over in a fresh session)` : ` (${args.retryAgentId} with your note)`) : ""}. A result turn will arrive automatically when it finishes — do not poll.`,
+          output: `Workflow "${r.name}" resumed (runId ${args.resumeRunId}); ${r.replayable} completed agent(s) replay from the journal, ${r.continuable} unfinished agent(s) continue in their own session${args.retryAgentId ? (args.retryFresh ? ` (${args.retryAgentId} starts over in a fresh session` : ` (${args.retryAgentId} with your note`) + (args.retryModel ? ` on ${args.retryModel})` : ")") : ""}${args.resumeModel ? `; every agent that still has to run uses ${args.resumeModel}` : ""}. A result turn will arrive automatically when it finishes — do not poll.`,
           metadata: { runId: args.resumeRunId },
         }
       }

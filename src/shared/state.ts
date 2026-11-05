@@ -115,6 +115,12 @@ export interface AgentState {
   retryNote?: string
   /** how many times the user started this agent over in a fresh session (S) */
   restarts?: number
+  /**
+   * model the user switched this agent to (m in the TUI, or a run-wide M),
+   * e.g. "anthropic/claude-haiku-4-5": every prompt from then on uses it, also
+   * after a resume. `model` shows the same value once it is applied.
+   */
+  modelOverride?: string
 }
 
 export interface RunLogEntry {
@@ -164,6 +170,12 @@ export interface RunState {
   mainSessionID?: string
   /** model the starting session used; agents without an explicit model inherit it (needed to resume) */
   defaultModel?: string
+  /**
+   * model the user switched the whole run to (M in the TUI): every agent that
+   * still has to run, including ones the script spawns later, uses it instead
+   * of the script's choice. Kept across a resume.
+   */
+  modelOverride?: string
   /** the script's `args` value, kept so a resume re-runs the script with the same input */
   args?: unknown
   /** set when the run was resumed after its engine died (opencode exit/crash) */
@@ -223,13 +235,21 @@ export function engineLiveness(
  *            a fresh session (the optional `note` goes with the task); the
  *            script keeps waiting for the result
  * - `stop`   aborts the agent and hands `null` to the script (skip)
- * `retry` / `restart` on a run with no live engine resume the whole run and
- * continue (or start over) that agent with the note.
+ * - `model`  switches the agent to `model` ("provider/model", or a bare model
+ *            id) and continues it: a running agent is interrupted and goes on
+ *            in its session with the new model, a paused or held one continues
+ *            with it, a queued one starts with it. Without `agentId` the whole
+ *            run switches: every agent that has not finished, plus every agent
+ *            the script spawns from now on
+ * `retry` / `restart` / `model` on a run with no live engine resume the whole
+ * run and continue (or start over) that agent with the note / model.
  */
 export interface ControlState {
-  action?: "pause" | "resume" | "stop" | "retry" | "restart" | "message"
+  action?: "pause" | "resume" | "stop" | "retry" | "restart" | "message" | "model"
   agentId?: string
   note?: string
+  /** with action "model": the model to switch to */
+  model?: string
   pause?: boolean
   resume?: boolean
   stop?: boolean

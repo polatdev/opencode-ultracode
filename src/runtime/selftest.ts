@@ -737,6 +737,184 @@ return { slow: await agent("slow task", { label: "slow" }) }
     console.log("  ok: message interrupted, follow-up carried the text, same session")
   }
 
+  // ---- test 7e: m / M switch an agent (or the whole run) to another model mid-run ----
+  console.log("test 7e: m switches a running agent's model (interrupted, same session), a queued one starts on it; M moves the whole run; unknown models are refused")
+  {
+    const S7 = `
+export const meta = { name: "t7e", description: "model switch", phases: [{ title: "A" }] }
+phase("A")
+const first = await parallel([() => agent("slow task", { label: "slow" }), () => agent("other task", { label: "other", model: "mock/opus" })])
+const late = await agent("late task", { label: "late" })
+return { first, late }
+`
+    let seq = 0
+    const prompts: Array<{ session: string; text: string; model?: string }> = []
+    const release = new Map<string, (v: any) => void>()
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t7e_${++seq}_${String(args.body?.title).split("/").pop()}` }
+        },
+        prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          const m = args.body?.model
+          prompts.push({ session: args.path.id, text, model: m ? `${m.providerID}/${m.modelID}` : undefined })
+          // the first prompt of "slow" and "other" hangs until aborted or released; everything else answers at once
+          if (/slow task|other task/.test(text) && !/follow-up/.test(text)) {
+            return new Promise((res) => release.set(args.path.id, res))
+          }
+          return Promise.resolve({ info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id}` }] })
+        },
+        async abort(args: any) {
+          release.get(args.path.id)?.({ info: { ...assistantMsg(args.path.id), error: { name: "MessageAbortedError", data: { message: "aborted" } } }, parts: [] })
+          release.delete(args.path.id)
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const engine = new RunEngine(
+      { client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", defaultModel: "mock/sonnet", availableModels: new Set(["mock/sonnet", "mock/opus", "mock/haiku"]), concurrency: 1 },
+      rid,
+    )
+    const done = engine.run({ script: S7 })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    const byLabel = (s: any, l: string): any => Object.values(s.agents).find((a: any) => a.label === l)
+    const s1 = await waitFor((s) => byLabel(s, "slow")?.status === "running" && byLabel(s, "other")?.status === "queued", "slow running, other queued (concurrency 1)")
+    assert.equal(byLabel(s1, "slow").model, "mock/sonnet", "inherits the session model")
+    assert.equal(prompts[0].model, "mock/sonnet")
+
+    // an unknown model changes nothing
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "model", agentId: byLabel(s1, "slow").id, model: "mock/nope", at: 1 }))
+    await waitFor((s) => s.logs.some((l: any) => /model "mock\/nope" is not available/.test(l.message)), "unknown model refused")
+    assert.equal(prompts.length, 1, "no interruption for a refused model")
+    assert.equal(stateOf().agents[byLabel(s1, "slow").id].model, "mock/sonnet")
+
+    // m on the running agent: interrupted, continues in the same session on the new model
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "model", agentId: byLabel(s1, "slow").id, model: "haiku", at: 2 }))
+    const s2 = await waitFor((s) => byLabel(s, "slow")?.status === "completed", "slow done on the new model")
+    const slow = byLabel(s2, "slow")
+    assert.equal(slow.model, "mock/haiku", "bare model id resolved against the available models")
+    assert.equal(slow.modelOverride, "mock/haiku")
+    assert.equal(slow.attempts, 2)
+    assert.equal(prompts.filter((p) => p.session === prompts[0].session).length, 2, "two prompts to slow (other may already have started)")
+    assert.equal(prompts[1].session, prompts[0].session, "same session")
+    assert.equal(prompts[1].model, "mock/haiku", "the follow-up goes to the new model")
+    assert.ok(/follow-up in the same session/.test(prompts[1].text))
+    assert.ok(s2.logs.some((l: any) => /slow: model → mock\/haiku \(was mock\/sonnet\)/.test(l.message)), "switch is logged")
+
+    // M while "other" runs on its script model: it switches too, and "late" (spawned afterwards) starts on it
+    const s3 = await waitFor((s) => byLabel(s, "other")?.status === "running", "other running")
+    assert.equal(prompts[2].model, "mock/opus", "script's explicit model")
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "model", model: "mock/haiku", at: 3 }))
+    const r = await done
+    assert.equal(r.status, "completed", `run should complete, error=${r.error}`)
+    const s4 = stateOf()
+    assert.equal(s4.modelOverride, "mock/haiku", "run-wide override is recorded")
+    assert.equal(byLabel(s4, "other").model, "mock/haiku")
+    assert.equal(byLabel(s4, "other").attempts, 2, "other was interrupted and continued")
+    assert.equal(prompts[3].model, "mock/haiku")
+    assert.equal(prompts[3].session, prompts[2].session, "other kept its session")
+    assert.equal(byLabel(s4, "late").model, "mock/haiku", "an agent spawned after M starts on the run model")
+    assert.equal(byLabel(s4, "late").modelOverride, "mock/haiku")
+    assert.equal(prompts[4].model, "mock/haiku")
+    assert.ok(!/follow-up/.test(prompts[4].text), "late got its task, not a follow-up")
+    assert.ok(s4.logs.some((l: any) => /run switched to mock\/haiku: 1 unfinished agent and every agent still to come/.test(l.message)), s4.logs.map((l: any) => l.message).join("\n"))
+    void s3
+    console.log("  ok: m interrupted + continued on the new model, M switched the running agent and the later one, unknown model refused")
+  }
+
+  // ---- test 7f: a queued agent switched with m starts on the new model; a resume keeps the switch ----
+  console.log("test 7f: m on a queued agent applies to its first prompt; after the engine dies the resumed agent keeps the switched model")
+  {
+    const S7 = `
+export const meta = { name: "t7f", description: "model switch on a queued agent", phases: [{ title: "A" }] }
+phase("A")
+const [a, b] = await parallel([() => agent("task a", { label: "a" }), () => agent("task b", { label: "b" })])
+return { a, b }
+`
+    let seq = 0
+    const prompts: Array<{ session: string; text: string; model?: string }> = []
+    let releaseA: ((v: any) => void) | undefined
+    let releaseB: ((v: any) => void) | undefined
+    let hangB = true
+    const client = {
+      session: {
+        async create(args: any) {
+          return { id: `ses_t7f_${++seq}_${String(args.body?.title).split("/").pop()}` }
+        },
+        async get(args: any) {
+          return { id: args.path.id }
+        },
+        prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          const m = args.body?.model
+          prompts.push({ session: args.path.id, text, model: m ? `${m.providerID}/${m.modelID}` : undefined })
+          if (/task a/.test(text) && !/follow-up/.test(text)) return new Promise((res) => (releaseA = res))
+          if (/task b/.test(text) && hangB) return new Promise((res) => (releaseB = res))
+          return Promise.resolve({ info: assistantMsg(args.path.id), parts: [{ type: "text", text: `done ${args.path.id}` }] })
+        },
+        async abort(args: any) {
+          const aborted = { info: { ...assistantMsg(args.path.id), error: { name: "MessageAbortedError", data: { message: "aborted" } } }, parts: [] }
+          if (/_a$/.test(args.path.id)) releaseA?.(aborted)
+          if (/_b$/.test(args.path.id)) releaseB?.(aborted)
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const deps = { client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", defaultModel: "mock/sonnet", availableModels: new Set(["mock/sonnet", "mock/haiku"]), concurrency: 1 }
+    const engine = new RunEngine(deps, rid)
+    const done = engine.run({ script: S7 })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const byLabel = (s: any, l: string): any => Object.values(s.agents).find((a: any) => a.label === l)
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    const s1 = await waitFor((s) => byLabel(s, "a")?.status === "running" && byLabel(s, "b")?.status === "queued", "a running, b queued")
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "model", agentId: byLabel(s1, "b").id, model: "mock/haiku", at: 1 }))
+    await waitFor((s) => byLabel(s, "b")?.model === "mock/haiku", "b switched while queued")
+    assert.equal(prompts.length, 1, "a queued agent is not interrupted")
+    releaseA?.({ info: assistantMsg(prompts[0].session), parts: [{ type: "text", text: "done a" }] })
+    await waitFor((s) => byLabel(s, "b")?.status === "running", "b running")
+    assert.equal(prompts[1].model, "mock/haiku", "b's first prompt uses the switched model")
+    assert.ok(!/follow-up/.test(prompts[1].text), "b got its task")
+    // the engine dies while b runs; the resumed run continues b in its session, still on haiku
+    engine.shutdown("test: engine died")
+    await done
+    const prior = loadPriorRun(runsRoot, rid)!
+    assert.equal(byLabel(prior.state, "b").modelOverride, "mock/haiku")
+    hangB = false
+    const e2 = new RunEngine(deps, rid)
+    const r2 = await e2.run({ resume: prior })
+    assert.equal(r2.status, "completed", r2.error)
+    const s2 = stateOf()
+    assert.equal(byLabel(s2, "b").continued, true)
+    assert.equal(byLabel(s2, "b").model, "mock/haiku", "the switch survives a resume")
+    assert.equal(prompts[2].model, "mock/haiku")
+    assert.equal(prompts[2].session, prompts[1].session)
+    assert.ok(s2.logs.some((l: any) => /b: keeps the model you switched it to \(mock\/haiku\)/.test(l.message)))
+    // a resume may also ask for yet another model for one agent
+    const prior2 = loadPriorRun(runsRoot, rid)!
+    assert.equal(prior2.state.status, "completed")
+    console.log("  ok: queued agent started on the switched model; the switch survived a resume")
+  }
+
   // ---- test 7d: S after the run ended redoes even a completed agent from scratch ----
   console.log("test 7d: resume with restartAgents re-runs a completed agent in a fresh session, the rest replay")
   {

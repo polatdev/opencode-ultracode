@@ -35,7 +35,15 @@ export interface EngineClient {
 }
 
 /** what the user (or the tool) asked an agent to do next */
-type Decision = { kind: "retry"; note?: string } | { kind: "restart"; note?: string } | { kind: "skip" }
+type Decision =
+  | {
+      kind: "retry"
+      note?: string
+      /** only meant to interrupt (model switch): an answer that came back complete anyway is kept */
+      ifInterrupted?: boolean
+    }
+  | { kind: "restart"; note?: string }
+  | { kind: "skip" }
 
 /** why the next prompt to an agent is a follow-up rather than the task itself */
 interface FollowUp {
@@ -99,6 +107,16 @@ export interface RunOptions {
    * are then taken out of the replay set. A note for them goes in `retryNotes`.
    */
   restartAgents?: string[]
+  /**
+   * With `resume`: models for agents of the prior run (by id) that continue or
+   * start over with a different model ("provider/model" or a bare model id).
+   */
+  retryModels?: Record<string, string>
+  /**
+   * With `resume`: every agent that still has to run uses this model (the
+   * prior run's own `modelOverride` applies when this is left out).
+   */
+  modelOverride?: string
 }
 
 /** what loadPriorRun() recovers from a run folder for a resume */
@@ -255,6 +273,11 @@ export class RunEngine {
   private retryNotes: Record<string, string> = {}
   /** agents of the prior run that start over in a fresh session (resume with restartAgents) */
   private restartAgents = new Set<string>()
+  private retryModels: Record<string, string> = {}
+  /** model the user switched an agent to (m): read by its attempt loop before every prompt */
+  private agentModels = new Map<string, ModelRef>()
+  /** model the user switched the whole run to (M): every agent spawned from then on uses it */
+  private runModel: ModelRef | undefined
   private startedAt: number
   private resolveModelLabel: (m: ModelRef) => string
 
@@ -498,7 +521,13 @@ export class RunEngine {
       this.replay = prior.replay
       this.continuable = prior.continuable
       this.retryNotes = opts.retryNotes ?? {}
+      this.retryModels = opts.retryModels ?? {}
       this.restartAgents = new Set(opts.restartAgents ?? [])
+      const wanted = opts.modelOverride ?? prior.state.modelOverride
+      if (wanted) {
+        this.runModel = this.lookupModel(wanted)
+        if (!this.runModel) this.deps.log?.("warn", `workflow resume: model "${wanted}" is not available; agents keep their own models`)
+      }
       // an agent the user wants to start over: even a completed one leaves the
       // replay set so its agent() call runs again (in a fresh session)
       for (const id of this.restartAgents) {
@@ -539,6 +568,7 @@ export class RunEngine {
       directory: join(this.deps.opencodeDir, ".."),
       mainSessionID: this.deps.mainSessionID || undefined,
       defaultModel: this.deps.defaultModel,
+      modelOverride: this.runModel ? this.resolveModelLabel(this.runModel) : undefined,
       args: opts.args,
       // liveness proof for readers (TUI): whoever finds this file can check the
       // pid instead of guessing from the file's age
@@ -555,12 +585,15 @@ export class RunEngine {
       const cont = [...prior.continuable.values()].reduce((n, l) => n + l.length, 0)
       const fresh = this.restartAgents.size
       const notes = Object.keys(this.retryNotes).filter((id) => this.retryNotes[id]).length
+      const models = Object.keys(this.retryModels).filter((id) => this.retryModels[id]).length
       this.logLine(
         "log",
         `resumed (${prior.replayable} completed agent${prior.replayable === 1 ? "" : "s"} replay from the journal` +
           (cont - fresh > 0 ? `, ${cont - fresh} continue in their own session${cont - fresh === 1 ? "" : "s"}` : "") +
           (fresh ? `, ${fresh} start${fresh === 1 ? "s" : ""} over in a fresh session` : "") +
           (notes ? `, ${notes} with a note from you` : "") +
+          (models ? `, ${models} with a different model` : "") +
+          (this.runModel ? `, every agent on ${this.resolveModelLabel(this.runModel)}` : "") +
           ")",
       )
       this.writeJournal({ type: "run-start", runId: this.runId, name: meta.name, agentEstimate: total, at: Date.now(), resumed: true, replayable: prior.replayable })
@@ -714,7 +747,9 @@ export class RunEngine {
     const phaseIndex = this.ensurePhase(phaseTitle)
     if (this.currentPhase === "" && !opts.phase) this.currentPhase = phaseTitle
 
-    const model = this.resolveModel(opts.model)
+    // the run-wide switch (M) beats the script's choice; a per-agent switch (m)
+    // is picked up by the attempt loop before each prompt
+    let model = this.runModel ?? this.resolveModel(opts.model)
     const agentType = this.resolveAgentType(opts, label)
     const agent: AgentState = {
       id,
@@ -723,6 +758,7 @@ export class RunEngine {
       phaseIndex,
       status: "queued",
       model: model ? this.resolveModelLabel(model) : this.deps.defaultModel ?? "default",
+      modelOverride: this.runModel ? this.resolveModelLabel(this.runModel) : undefined,
       tokens: 0,
       contextTokens: 0,
       outputTokens: 0,
@@ -778,8 +814,8 @@ export class RunEngine {
       if (this.pausedAgents.has(id)) {
         const d = await this.holdForDecision(agent, "paused")
         if (d.kind === "skip") return this.cancel(agent, "stopped by user")
-        // S on an agent that never ran: nothing to throw away, the note rides along
-        if (d.kind === "restart" && d.note) followUp = { note: d.note, fresh: true }
+        // S or R on an agent that never ran: nothing to throw away, the note rides along
+        if (d.note) followUp = { note: d.note, fresh: true }
       }
       agent.status = "running"
       agent.startedAt = Date.now()
@@ -789,6 +825,14 @@ export class RunEngine {
       if (prior) {
         const note = this.retryNotes[prior.id]
         const fresh = this.restartAgents.has(prior.id)
+        // the model the user asked for on this resume, else the one the agent
+        // was already switched to before the engine died
+        const wantedModel = this.retryModels[prior.id] || (!this.runModel ? prior.modelOverride : undefined)
+        if (wantedModel) {
+          const m = this.lookupModel(wantedModel)
+          if (m) this.switchAgentModel(agent, m, this.retryModels[prior.id] ? "resume" : "carried")
+          else this.logLine("log", `${label}: model "${wantedModel}" is not available; keeps ${agent.model}`)
+        }
         if (fresh) {
           // S after the run ended: the earlier session is dropped on purpose;
           // what it cost stays on the agent, everything else starts from zero
@@ -874,10 +918,15 @@ export class RunEngine {
         }
         if (early?.kind === "retry") {
           this.decisions.delete(id)
-          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: false }
+          // before the first prompt there is no task in the session yet: the
+          // note rides along with the task instead of a follow-up
+          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: !agent.attempts }
           if (early.note) agent.retryNote = early.note
         }
 
+        // m / M while it was queued, running or held: from now on every prompt uses the new model
+        const switched = this.agentModels.get(id)
+        if (switched) model = switched
         agent.attempts = (agent.attempts ?? 0) + 1
         const body: any = {
           parts: [{ type: "text", text: this.subagentPrompt(prompt, phaseTitle, opts, followUp) }],
@@ -895,8 +944,10 @@ export class RunEngine {
         this.recount()
         this.markDirty()
 
-        // interrupted on purpose (P / X / R while it was running)?
+        // interrupted on purpose (P / X / R / m while it was running)?
         if (this.stoppedAgents.has(id)) return this.cancel(agent, "stopped by user")
+        const pendingD = this.decisions.get(id)
+        if (pendingD?.kind === "retry" && pendingD.ifInterrupted && !info.error) this.decisions.delete(id)
         if (this.pausedAgents.has(id) && !info.error && !this.decisions.has(id)) {
           // the answer came back complete just as the pause landed (likely when
           // a run-level pause interrupts many agents at once): keep it instead
@@ -984,6 +1035,7 @@ export class RunEngine {
       this.pausedAgents.delete(id)
       this.runPausedAgents.delete(id)
       this.decisions.delete(id)
+      this.agentModels.delete(id)
     }
   }
 
@@ -1132,22 +1184,45 @@ export class RunEngine {
 
   private resolveModel(requested?: string): ModelRef | undefined {
     if (!requested) return this.parseModel(this.deps.defaultModel)
-    const direct = this.parseModel(requested)
+    const hit = this.lookupModel(requested)
+    if (hit) return hit
+    // not in the known set: fall back to session model and note it
+    this.logLine("log", `model "${requested}" not found in available models; using session model for agent`)
+    return this.parseModel(this.deps.defaultModel)
+  }
+
+  /**
+   * "provider/model" or a bare model id → a known model, or undefined. With no
+   * model list at hand (the provider listing failed) a "provider/model" form
+   * is taken at face value, so the user can still switch models.
+   */
+  private lookupModel(requested: string): ModelRef | undefined {
+    const direct = this.parseModel(requested.trim())
     if (direct) {
-      if (this.deps.availableModels.has(`${direct.providerID}/${direct.modelID}`)) return direct
-      // not in the known set: fall back to session model and note it
-      this.logLine("log", `model "${requested}" not found in available models; using session model for agent`)
-      return this.parseModel(this.deps.defaultModel)
+      if (this.deps.availableModels.has(`${direct.providerID}/${direct.modelID}`) || this.deps.availableModels.size === 0) return direct
+      return undefined
     }
-    // bare name: match any provider/modelID
-    const hits: string[] = []
+    const bare = requested.trim()
     for (const m of this.deps.availableModels) {
       const i = m.indexOf("/")
-      if (m.slice(i + 1) === requested || m === requested) hits.push(m)
+      if (m.slice(i + 1) === bare || m === bare) return this.parseModel(m)
     }
-    if (hits.length >= 1) return this.parseModel(hits[0])!
-    this.logLine("log", `model "${requested}" not found; using session model for agent`)
-    return this.parseModel(this.deps.defaultModel)
+    return undefined
+  }
+
+  /**
+   * Point an agent at another model. The attempt loop reads it before its next
+   * prompt, so a queued agent starts with it and a running / held one continues
+   * with it in the same session (opencode keeps the conversation across models).
+   */
+  private switchAgentModel(agent: AgentState, m: ModelRef, how: "user" | "run" | "resume" | "carried"): void {
+    const label = this.resolveModelLabel(m)
+    const was = agent.model
+    this.agentModels.set(agent.id, m)
+    agent.model = label
+    agent.modelOverride = label
+    if (how === "carried") this.logLine("log", `${agent.label}: keeps the model you switched it to (${label})`)
+    else if (was !== label) this.logLine("log", `${agent.label}: model → ${label} (was ${was})${how === "run" ? " — run-wide switch" : ""}`)
   }
 
   /**
@@ -1231,8 +1306,13 @@ export class RunEngine {
     try {
       rmSync(p, { force: true })
     } catch {}
+    const model = typeof ctl.model === "string" ? ctl.model.trim() || undefined : undefined
     if (typeof ctl.agentId === "string" && ctl.agentId) {
-      this.controlAgent(ctl.agentId, String(ctl.action ?? ""), typeof ctl.note === "string" ? ctl.note.trim() || undefined : undefined)
+      this.controlAgent(ctl.agentId, String(ctl.action ?? ""), typeof ctl.note === "string" ? ctl.note.trim() || undefined : undefined, model)
+      return
+    }
+    if (ctl.action === "model") {
+      this.controlRunModel(model)
       return
     }
     // accept both shapes: {"stop":true} and {"action":"stop"}
@@ -1269,7 +1349,7 @@ export class RunEngine {
    * restart (abort, drop the session, start the task over in a fresh one),
    * stop (abort and hand null to the script).
    */
-  private controlAgent(id: string, action: string, note?: string): void {
+  private controlAgent(id: string, action: string, note?: string, model?: string): void {
     const a = this.state.agents[id]
     if (!a) {
       this.logLine("log", `no agent ${id} in this run`)
@@ -1279,6 +1359,28 @@ export class RunEngine {
     const live = a.status === "running" || a.status === "queued"
     const waiting = !!a.held
     switch (action) {
+      case "model": {
+        if (!model) {
+          this.logLine("log", `${a.label}: no model given`)
+          return
+        }
+        if (!live && !waiting) {
+          this.logLine("log", `${a.label} is ${a.status}; the script already has its result — S after the run ends redoes it`)
+          return
+        }
+        const m = this.lookupModel(model)
+        if (!m) {
+          this.logLine("log", `${a.label}: model "${model}" is not available; keeps ${a.model}`)
+          return
+        }
+        if (this.resolveModelLabel(m) === a.model) {
+          this.logLine("log", `${a.label} already runs on ${a.model}`)
+          return
+        }
+        this.switchAgentModel(a, m, "user")
+        this.continueWithNewModel(a)
+        break
+      }
       case "pause":
         if (!live) {
           this.logLine("log", `${a.label} is ${a.status}; nothing to pause`)
@@ -1339,6 +1441,49 @@ export class RunEngine {
       default:
         this.logLine("log", `unknown agent action "${action}"`)
     }
+    this.markDirty()
+  }
+
+  /** after a model switch: a running agent is interrupted, a held / paused one is released — both continue in their session */
+  private continueWithNewModel(a: AgentState): void {
+    if (a.status === "running") {
+      this.decisions.set(a.id, { kind: "retry", ifInterrupted: true })
+      this.abortAgent(a)
+      this.logLine("log", `${a.label}: interrupted, continues on ${a.model}`)
+    } else if (a.held) {
+      this.decisions.set(a.id, { kind: "retry" })
+      this.logLine("log", `${a.label}: ${a.status === "paused" ? "resumes" : "retries"} on ${a.model}`)
+    }
+    // queued: nothing to do, the first prompt picks the model up
+  }
+
+  /**
+   * M: the whole run moves to another model — every agent that has not
+   * finished switches now (running ones are interrupted and continue), and
+   * every agent the script spawns from here on starts on it.
+   */
+  private controlRunModel(model?: string): void {
+    if (this.stopRequested) return
+    if (!model) {
+      this.logLine("log", "run-wide model switch: no model given")
+      return
+    }
+    const m = this.lookupModel(model)
+    if (!m) {
+      this.logLine("log", `model "${model}" is not available; nothing changed`)
+      return
+    }
+    const label = this.resolveModelLabel(m)
+    this.runModel = m
+    this.state.modelOverride = label
+    let n = 0
+    for (const a of Object.values(this.state.agents)) {
+      if (isSettled(a) || a.model === label) continue
+      this.switchAgentModel(a, m, "run")
+      this.continueWithNewModel(a)
+      n++
+    }
+    this.logLine("log", `run switched to ${label}: ${n} unfinished agent${n === 1 ? "" : "s"} and every agent still to come`)
     this.markDirty()
   }
 
