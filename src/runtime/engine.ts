@@ -51,7 +51,11 @@ interface FollowUp {
   reason?: string
   /** free-text note from the user */
   note?: string
-  /** true when the follow-up goes to a fresh session (the earlier one is gone): the full task is repeated */
+  /**
+   * true when the session does not hold the task yet — a fresh session (the
+   * earlier one is gone) or a first prompt that never arrived: the full task
+   * is sent instead of a follow-up that refers back to it
+   */
   fresh: boolean
 }
 
@@ -715,7 +719,9 @@ export class RunEngine {
     if (!stages.length) throw new Error("pipeline() needs at least one stage")
     const results = await Promise.all(
       items.map(async (item, index) => {
-        let prev: any = null
+        // the first stage has no previous result, so it receives the item itself:
+        // both `item => agent(...)` and `(prev, item) => agent(...)` work
+        let prev: any = item
         try {
           // each stage runs one level deeper than the code that called pipeline(),
           // so agents it spawns take priority over agents of earlier stages
@@ -775,6 +781,15 @@ export class RunEngine {
     this.recount()
     this.markDirty()
     this.writeJournal({ type: "agent-start", id, label, phase: phaseTitle, at: Date.now() })
+
+    // an object (or a pending promise) dropped into the prompt without
+    // JSON.stringify / await: the agent would be working from a placeholder
+    const leaked = /\[object (?:Object|Promise)\]/.exec(agent.prompt)
+    if (leaked)
+      this.logLine(
+        "log",
+        `${label}: the prompt contains "${leaked[0]}" — a value was put into it without JSON.stringify()${leaked[0].includes("Promise") ? " / await" : ""}, so the agent cannot see that data`,
+      )
 
     const hit = this.takeReplay(phaseTitle, label, agent.prompt)
     if (hit) {
@@ -867,15 +882,15 @@ export class RunEngine {
         }
         if (note) agent.retryNote = note
       }
-      if (!sessionId) {
-        const session = unwrap(await this.deps.client.session.create({
-          body: { parentID: this.deps.mainSessionID, title: `wf/${this.state.name}/${label}` },
-        }))
-        sessionId = session.id as string
-      }
-      agent.sessionId = sessionId
-      this.sessionToAgent.set(sessionId, id)
-      this.deps.onChildSession?.(id, sessionId)
+      // A session carried over from the earlier run is tracked right away. A new
+      // one is opened by the attempt itself, so failing to open it is handled
+      // like any other failed attempt instead of ending the agent.
+      if (sessionId) this.trackSession(agent, sessionId)
+      // does the session hold the task? (a carried-over one does; a new one only
+      // once a prompt came back, or once the host reported a message in it;
+      // no session, no task)
+      let taskInSession = !!sessionId
+      const hasTask = () => !!sessionId && (taskInSession || !!this.sessionMsgTotals.get(sessionId)?.size)
 
       // --- attempt loop -------------------------------------------------------
       // Every prompt goes to the same session, so a retry (automatic or by the
@@ -894,10 +909,10 @@ export class RunEngine {
           const d = await this.holdForDecision(agent, "paused")
           if (d.kind === "skip") return this.cancel(agent, "stopped by user")
           if (d.kind === "restart") {
-            followUp = await this.freshStart(agent, label, d.note)
+            followUp = this.freshStart(agent, label, d.note)
             sessionId = agent.sessionId
           } else {
-            followUp = { reason: "you were paused by the user", note: d.note, fresh: false }
+            followUp = { reason: "you were paused by the user", note: d.note, fresh: !hasTask() }
             if (d.note) agent.retryNote = d.note
           }
           agent.status = "running"
@@ -911,91 +926,118 @@ export class RunEngine {
         }
         if (early?.kind === "restart") {
           this.decisions.delete(id)
-          followUp = await this.freshStart(agent, label, early.note)
+          followUp = this.freshStart(agent, label, early.note)
           sessionId = agent.sessionId
           agent.status = "running"
           this.markDirty()
         }
         if (early?.kind === "retry") {
           this.decisions.delete(id)
-          // before the first prompt there is no task in the session yet: the
-          // note rides along with the task instead of a follow-up
-          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: !agent.attempts }
+          // without the task in the session (nothing was sent yet, or it never
+          // arrived) the note rides along with the task instead of a follow-up
+          followUp = { reason: followUp?.reason, note: early.note ?? followUp?.note, fresh: !agent.attempts || !hasTask() }
           if (early.note) agent.retryNote = early.note
         }
 
         // m / M while it was queued, running or held: from now on every prompt uses the new model
         const switched = this.agentModels.get(id)
         if (switched) model = switched
-        agent.attempts = (agent.attempts ?? 0) + 1
-        const body: any = {
-          parts: [{ type: "text", text: this.subagentPrompt(prompt, phaseTitle, opts, followUp) }],
-          // a sub-agent never starts a workflow of its own: the run would nest
-          // and escape the concurrency cap, the budget and the /workflows view
-          tools: { workflow: false },
-        }
-        if (model) body.model = { providerID: model.providerID, modelID: model.modelID }
-        if (agentType) body.agent = agentType
-        const res = unwrap(await this.deps.client.session.prompt({ path: { id: sessionId }, body }))
-        const info = res?.info
-        if (!info) throw new Error("empty session response")
-        this.recordMessage(info)
-        if (info.time?.completed) agent.endedAt = info.time.completed
-        this.recount()
-        this.markDirty()
 
-        // interrupted on purpose (P / X / R / m while it was running)?
-        if (this.stoppedAgents.has(id)) return this.cancel(agent, "stopped by user")
-        const pendingD = this.decisions.get(id)
-        if (pendingD?.kind === "retry" && pendingD.ifInterrupted && !info.error) this.decisions.delete(id)
-        if (this.pausedAgents.has(id) && !info.error && !this.decisions.has(id)) {
-          // the answer came back complete just as the pause landed (likely when
-          // a run-level pause interrupts many agents at once): keep it instead
-          // of asking the agent to continue work it has already finished
-          this.pausedAgents.delete(id)
-          this.runPausedAgents.delete(id)
-        } else if (this.pausedAgents.has(id) || this.decisions.has(id)) continue
+        // --- one attempt: open the session if there is none, send the prompt ---
+        // Anything that raises here (the session cannot be opened, the prompt
+        // call fails, an empty response) is a failed attempt like a provider
+        // error: the agent is held for the user instead of handing null to the script.
+        let res: any
+        let raised: string | undefined
+        try {
+          if (!sessionId) {
+            sessionId = await this.openSession(agent, label)
+            taskInSession = false
+          }
+          agent.attempts = (agent.attempts ?? 0) + 1
+          const body: any = {
+            parts: [{ type: "text", text: this.subagentPrompt(prompt, phaseTitle, opts, followUp) }],
+            // a sub-agent never starts a workflow of its own: the run would nest
+            // and escape the concurrency cap, the budget and the /workflows view
+            tools: { workflow: false },
+          }
+          if (model) body.model = { providerID: model.providerID, modelID: model.modelID }
+          if (agentType) body.agent = agentType
+          res = unwrap(await this.deps.client.session.prompt({ path: { id: sessionId }, body }))
+          if (!res?.info) throw new Error("empty session response")
+          taskInSession = true
+        } catch (e) {
+          // a run-level stop and X are settled by the outer handler (cancelled, not failed)
+          if (this.stopRequested || e instanceof RunAbortedError || this.stoppedAgents.has(id)) throw e
+          // interrupted on purpose (P / R / S / m): the loop picks the decision up
+          if (this.pausedAgents.has(id) || this.decisions.has(id)) continue
+          raised = errText(e)
+        }
 
         let failure: string | undefined
-        if (info.error) {
-          failure = typeof info.error === "string" ? info.error : info.error?.message ?? JSON.stringify(info.error)
+        const info = res?.info
+        if (raised !== undefined) {
+          failure = raised
         } else {
-          const text = finalText(res?.parts)
-          if (!opts.schema) {
-            agent.outcomeText = truncate(text, 4000)
-            return this.terminate(agent, "completed", text)
-          }
-          const ex = extractJson(text)
-          if (!ex.ok) {
-            // the whole reason (parse error or "cut off", plus what we received)
-            // goes back to the model in the follow-up, so it fixes the right thing
-            failure = `previous response was not valid JSON: ${ex.error}`
-            agent.activity.push({ tool: "StructuredOutput", title: "invalid output", preview: ex.error, startedAt: Date.now(), endedAt: Date.now() })
+          this.recordMessage(info)
+          if (info.time?.completed) agent.endedAt = info.time.completed
+          this.recount()
+          this.markDirty()
+
+          // interrupted on purpose (P / X / R / m while it was running)?
+          if (this.stoppedAgents.has(id)) return this.cancel(agent, "stopped by user")
+          const pendingD = this.decisions.get(id)
+          if (pendingD?.kind === "retry" && pendingD.ifInterrupted && !info.error) this.decisions.delete(id)
+          if (this.pausedAgents.has(id) && !info.error && !this.decisions.has(id)) {
+            // the answer came back complete just as the pause landed (likely when
+            // a run-level pause interrupts many agents at once): keep it instead
+            // of asking the agent to continue work it has already finished
+            this.pausedAgents.delete(id)
+            this.runPausedAgents.delete(id)
+          } else if (this.pausedAgents.has(id) || this.decisions.has(id)) continue
+
+          if (info.error) {
+            failure = typeof info.error === "string" ? info.error : info.error?.message ?? JSON.stringify(info.error)
           } else {
-            if (ex.repaired) {
-              this.logLine("log", `${label}: JSON output repaired (${ex.repaired})`)
-              agent.activity.push({ tool: "StructuredOutput", title: "repaired output", preview: ex.repaired, startedAt: Date.now(), endedAt: Date.now() })
+            const text = finalText(res?.parts)
+            if (!opts.schema) {
+              agent.outcomeText = truncate(text, 4000)
+              return this.terminate(agent, "completed", text)
             }
-            try {
-              validateSchema(ex.value, opts.schema)
-              agent.outcome = ex.value
-              agent.outcomeText = truncate(JSON.stringify(ex.value, null, 2), 4000)
-              return this.terminate(agent, "completed", ex.value)
-            } catch (e: any) {
-              failure = `previous JSON failed schema validation: ${e?.message ?? e}`
+            const ex = extractJson(text)
+            if (!ex.ok) {
+              // the whole reason (parse error or "cut off", plus what we received)
+              // goes back to the model in the follow-up, so it fixes the right thing
+              failure = `previous response was not valid JSON: ${ex.error}`
+              agent.activity.push({ tool: "StructuredOutput", title: "invalid output", preview: ex.error, startedAt: Date.now(), endedAt: Date.now() })
+            } else {
+              if (ex.repaired) {
+                this.logLine("log", `${label}: JSON output repaired (${ex.repaired})`)
+                agent.activity.push({ tool: "StructuredOutput", title: "repaired output", preview: ex.repaired, startedAt: Date.now(), endedAt: Date.now() })
+              }
+              try {
+                validateSchema(ex.value, opts.schema)
+                agent.outcome = ex.value
+                agent.outcomeText = truncate(JSON.stringify(ex.value, null, 2), 4000)
+                return this.terminate(agent, "completed", ex.value)
+              } catch (e: any) {
+                failure = `previous JSON failed schema validation: ${e?.message ?? e}`
+              }
             }
           }
         }
 
-        // failed attempt: retry on our own first, then ask the user
+        // failed attempt: an answer that came back wrong is retried on our own
+        // first (the model can fix it in a follow-up); an attempt that raised
+        // goes straight to the user, who knows whether trying again makes sense
         autoAttempts++
-        if (autoAttempts < maxAuto) {
+        if (raised === undefined && autoAttempts < maxAuto) {
           followUp = { reason: failure, fresh: false }
           this.markDirty()
           continue
         }
         agent.status = "failed"
-        agent.error = opts.schema && !info.error ? `structured output failed after ${agent.attempts} attempts (${failure})` : failure
+        agent.error = opts.schema && raised === undefined && !info.error ? `structured output failed after ${agent.attempts} attempts (${failure})` : failure
         agent.endedAt = Date.now()
         this.writeJournal({ type: "agent-done", id, status: "failed", error: agent.error, at: Date.now() })
         if (!this.holdFailed || this.stopRequested) {
@@ -1008,10 +1050,11 @@ export class RunEngine {
           return null
         }
         if (d.kind === "restart") {
-          followUp = await this.freshStart(agent, label, d.note)
+          followUp = this.freshStart(agent, label, d.note)
           sessionId = agent.sessionId
         } else {
-          followUp = { reason: agent.error, note: d.note, fresh: false }
+          // the task is repeated when it may never have reached the session
+          followUp = { reason: agent.error, note: d.note, fresh: !hasTask() }
           if (d.note) agent.retryNote = d.note
         }
         agent.status = "running"
@@ -1109,22 +1152,16 @@ export class RunEngine {
   }
 
   /**
-   * S: start the task over. The agent's session is dropped and a new one is
-   * opened, so the next prompt is the full task again (plus the user's note).
-   * Billed tokens/cost so far stay on the agent; context, activity, live feed
-   * and tool count start from zero. An agent that was never prompted keeps its
-   * still-empty session.
+   * S: start the task over. The agent's session is dropped; the next attempt
+   * opens a new one (see openSession), so its prompt is the full task again
+   * (plus the user's note). Billed tokens/cost so far stay on the agent;
+   * context, activity, live feed and tool count start from zero. An agent that
+   * was never prompted keeps its still-empty session.
    */
-  private async freshStart(agent: AgentState, label: string, note?: string): Promise<FollowUp | undefined> {
+  private freshStart(agent: AgentState, label: string, note?: string): FollowUp | undefined {
     if (agent.attempts) {
-      const session = unwrap(await this.deps.client.session.create({
-        body: { parentID: this.deps.mainSessionID, title: `wf/${this.state.name}/${label}` },
-      }))
-      const sessionId = session.id as string
       if (agent.sessionId) this.sessionToAgent.delete(agent.sessionId)
-      this.sessionToAgent.set(sessionId, agent.id)
-      agent.sessionId = sessionId
-      this.deps.onChildSession?.(agent.id, sessionId)
+      agent.sessionId = undefined
       this.carried.set(agent.id, { t: agent.tokens || 0, o: agent.outputTokens || 0, c: agent.cost || 0 })
       agent.restarts = (agent.restarts ?? 0) + 1
       agent.activity = []
@@ -1144,6 +1181,24 @@ export class RunEngine {
     this.recount()
     this.markDirty()
     return note ? { note, fresh: true } : undefined
+  }
+
+  /** open a child session for the agent and start tracking it */
+  private async openSession(agent: AgentState, label: string): Promise<string> {
+    const session = unwrap(await this.deps.client.session.create({
+      body: { parentID: this.deps.mainSessionID, title: `wf/${this.state.name}/${label}` },
+    }))
+    const sessionId = session?.id
+    if (typeof sessionId !== "string" || !sessionId) throw new Error("could not open a session for the agent (no session id returned)")
+    this.trackSession(agent, sessionId)
+    return sessionId
+  }
+
+  /** the agent runs in this session from now on: its usage and live activity are routed to it */
+  private trackSession(agent: AgentState, sessionId: string): void {
+    agent.sessionId = sessionId
+    this.sessionToAgent.set(sessionId, agent.id)
+    this.deps.onChildSession?.(agent.id, sessionId)
   }
 
   private async sessionExists(sessionId: string): Promise<boolean> {

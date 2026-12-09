@@ -155,7 +155,10 @@ sessions from where they were, and agents you paused by hand with `P` stay
 paused until you resume them yourself.
 
 Automatic retries still happen first (a structured-output agent gets two
-attempts); every retry is a follow-up in the same session. To restore the old
+attempts); every retry is a follow-up in the same session. An attempt that never
+comes back with an answer (the session cannot be opened, the call to the provider
+fails) is held the same way without an automatic retry; `R` then sends the task
+again, because it may never have reached the session. To restore the old
 behaviour and have failures resolve to `null` immediately, start opencode
 with `ULTRACODE_HOLD_FAILED=0`.
 
@@ -247,17 +250,25 @@ return await agent(`Write the final report for these findings: ${JSON.stringify(
 |------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `agent(prompt, opts?)`       | Spawns a sub-agent in its own session. Resolves to the schema-validated object or the final text; `null` when the agent is stopped or when the user skips a failed agent (see above). `opts`: `label`, `phase`, `schema`, `model`, `agentType` (an opencode agent such as `explore` or `general`). Sub-agents never get the `workflow` tool. |
 | `parallel(thunks)`           | Runs `Array<() => Promise>` concurrently and waits for all of them. A throwing thunk becomes `null`.                                                                 |
-| `pipeline(items, ...stages)` | Runs each item through every stage independently, with no barrier between stages. When the concurrency cap is hit, later stages get free slots first, so items flow through end to end. The default choice. |
+| `pipeline(items, ...stages)` | Runs each item through every stage independently, with no barrier between stages. Each stage is called with `(prev, item, index)`; for the first stage `prev` is the item itself. When the concurrency cap is hit, later stages get free slots first, so items flow through end to end. The default choice. |
 | `phase(title)`               | Starts a display phase. Use the same titles as `meta.phases`. A `meta.phases` entry can declare `agents` (a count or the labels) so those agents show as pending, and count toward progress, from the start. |
 | `log(message)`               | Narrator line shown in the run view.                                                                                                                                 |
 | `args`                       | Whatever the tool call passed as `args`.                                                                                                                             |
-| `budget`                     | `{ total, spent(), remaining() }`. `agent()` throws once `total` is reached.                                                                                         |
+| `budget`                     | `{ total, spent(), remaining() }`. Runs have no token limit: `total` is `null` and `remaining()` is `Infinity`. `spent()` is the output tokens used so far. |
 
 `agent()` returns a Promise and must be awaited (directly, or through `parallel()` /
 `pipeline()`). A script is rejected before it starts when an un-awaited agent promise
 is put into a prompt or string (`JSON.stringify`, `${...}`, `+`), since the next agent
 would receive `{}` instead of the result; a promise that is merely never awaited is
 reported as a warning in the run log and in the tool's reply.
+
+Nothing travels between agents on its own. A sub-agent sees only the prompt the
+script gives it, so an earlier result has to be embedded in the next prompt, as in
+`${JSON.stringify(f)}` above; an object put into a prompt without `JSON.stringify`
+arrives as `[object Object]` and is reported in the run log. What comes back is the
+schema-validated object, or without a schema the last text block of the agent's
+final message. The value the script returns is the result of the run: it is what the
+session that started the workflow receives.
 
 Scripts have no filesystem, network or Node APIs. `Date.now()`, `Math.random()`
 and no-arg `new Date()` throw so a resumed run replays deterministically.

@@ -397,6 +397,53 @@ return out
   assert.equal(failed.length, 0, "pipeline stage throw should drop item, not fail agent (agent itself succeeded)")
   console.log("  ok: pipeline stages, item drop on stage error, parallel null on reject")
 
+  // ---- test 4b: the first pipeline stage receives the item; values leaked into a prompt are reported ----
+  console.log("test 4b: pipeline's first stage gets the item as its first argument; \"[object Object]\" in a prompt is logged")
+  {
+    const S4b = `
+export const meta = { name: "t4b", description: "first stage", phases: [{ title: "P" }] }
+phase("P")
+const dims = [{ key: "bugs", prompt: "review bugs" }, { key: "perf", prompt: "review perf" }]
+const out = await pipeline(
+  dims,
+  d => agent(d.prompt, { label: "review:" + d.key }),
+  (r, d, i) => d.key + "#" + i + "=" + r,
+)
+const obj = { findings: 3 }
+await agent(\`summarize \${obj}\`, { label: "leaky" })
+await agent("summarize " + JSON.stringify(obj), { label: "fine" })
+return out
+`
+    let seq = 0
+    const client = {
+      session: {
+        async create() {
+          return { id: `ses_t4b_${++seq}` }
+        },
+        async prompt(args: any) {
+          return { info: assistantMsg(args.path.id), parts: [{ type: "text", text: "answer" }] }
+        },
+        async abort() {
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const e = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const r = await e.run({ script: S4b })
+    assert.equal(r.status, "completed", r.error)
+    assert.deepEqual(JSON.parse(r.result!), ["bugs#0=answer", "perf#1=answer"], "first stage saw the item, later stages the previous result")
+    const s: any = JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const byLabel = (l: string) => Object.values(s.agents).find((a: any) => a.label === l) as any
+    assert.equal(byLabel("review:bugs").prompt, "review bugs")
+    assert.equal(byLabel("review:perf").prompt, "review perf")
+    assert.ok(!s.logs.some((l: any) => /dropped/.test(l.message)), "no item was dropped")
+    const leaks = s.logs.filter((l: any) => /the prompt contains "\[object Object\]"/.test(l.message))
+    assert.equal(leaks.length, 1, "only the prompt built without JSON.stringify is reported")
+    assert.ok(/^leaky: /.test(leaks[0].message) && /JSON\.stringify\(\)/.test(leaks[0].message), leaks[0].message)
+    console.log("  ok: `d => agent(d.prompt)` works as a first stage; the leaked object is named in the run log")
+  }
+
     // ---- test 5: resume after the engine died ----------------------------------
   console.log("test 5: resume a stopped run (completed agents replay from the journal)")
   {
@@ -524,6 +571,117 @@ return out
     assert.equal(seq, 2, "no new sessions were created")
     assert.ok(s2.logs.some((l: any) => l.message === "out:[{\"ok\":true},null]"), "script saw the retried result and null for the skipped one")
     console.log("  ok: hold → retry with note (same session) → completed; hold → skip → null")
+  }
+
+  // ---- test 6b: an attempt that raises is held too (no silent null) --------------
+  console.log("test 6b: a prompt call that throws, or a session that cannot be opened, holds the agent — R sends the task again, S opens a new session")
+  {
+    const S6b = `
+export const meta = { name: "t6b", description: "raised", phases: [{ title: "A" }] }
+phase("A")
+const out = await parallel([
+  () => agent("task one", { label: "net" }),
+  () => agent("task two", { label: "nosession" }),
+  () => agent("task three", { label: "again" }),
+])
+log("out:" + JSON.stringify(out))
+return out
+`
+    const prompts: Array<{ session: string; text: string }> = []
+    const creates: string[] = []
+    let seq = 0
+    const failedOnce = new Set<string>()
+    const once = (key: string) => (failedOnce.has(key) ? false : (failedOnce.add(key), true))
+    const client = {
+      session: {
+        async create(args: any) {
+          const label = String(args.body?.title).split("/").pop()!
+          // the first attempt to open a session for "nosession" fails
+          if (label === "nosession" && once("create")) throw new Error("server unavailable")
+          const id = `ses_t6b_${label}_${++seq}`
+          creates.push(id)
+          return { id }
+        },
+        async prompt(args: any) {
+          const text = String(args.body?.parts?.[0]?.text ?? "")
+          prompts.push({ session: args.path.id, text })
+          // the first prompt of "net" and of "again" never comes back
+          if (/task one/.test(text) && once("net")) throw new Error("ECONNRESET")
+          if (/task three/.test(text) && once("again")) throw new Error("socket hang up")
+          return { info: assistantMsg(args.path.id), parts: [{ type: "text", text: "done" }] }
+        },
+        async abort() {
+          return true
+        },
+      },
+    }
+    const rid = generateRunId()
+    const engine = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid)
+    const done = engine.run({ script: S6b })
+    const stateOf = () => JSON.parse(readFileSync(join(runsRoot, rid, "state.json"), "utf8"))
+    const waitFor = async (pred: (s: any) => boolean, what: string) => {
+      for (let i = 0; i < 100; i++) {
+        engine.flushNow()
+        const s = stateOf()
+        if (pred(s)) return s
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      throw new Error(`timed out waiting for: ${what}`)
+    }
+    const s1 = await waitFor((s) => Object.values(s.agents).filter((a: any) => a.held).length === 3, "all three agents held")
+    const by = (s: any, l: string) => Object.values(s.agents).find((a: any) => a.label === l) as any
+    const net = by(s1, "net")
+    const nosession = by(s1, "nosession")
+    const again = by(s1, "again")
+    assert.equal(net.status, "failed")
+    assert.equal(net.error, "ECONNRESET", "the raised error is the agent's error")
+    assert.equal(net.attempts, 1, "an attempt that raised is not retried automatically")
+    assert.equal(nosession.status, "failed")
+    assert.equal(nosession.error, "server unavailable")
+    assert.equal(nosession.attempts ?? 0, 0, "no prompt was sent without a session")
+    assert.equal(nosession.sessionId, undefined)
+    assert.equal(s1.status, "running", "the run waits instead of handing null to the script")
+    assert.equal(s1.agentDone, 0)
+
+    // R on "net": same session, and the task is sent again because it may never have arrived
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "retry", agentId: net.id, note: "try again", at: 1 }))
+    await waitFor((s) => s.agents[net.id].status === "completed", "net completed after retry")
+    const netPrompts = prompts.filter((p) => p.session === net.sessionId)
+    assert.equal(netPrompts.length, 2, "both prompts went to the same session")
+    assert.ok(/--- TASK ---\ntask one/.test(netPrompts[1].text) && /Note from the user: try again/.test(netPrompts[1].text), "retry repeats the task with the note")
+    assert.ok(!/earlier in this conversation/.test(netPrompts[1].text), "no follow-up that points at a task the session may not have")
+
+    // R on "nosession": the session is opened now, the first prompt is the plain task
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "retry", agentId: nosession.id, at: 1 }))
+    const s2 = await waitFor((s) => s.agents[nosession.id].status === "completed", "nosession completed after retry")
+    const nsPrompts = prompts.filter((p) => p.session === s2.agents[nosession.id].sessionId)
+    assert.equal(nsPrompts.length, 1)
+    assert.ok(/--- TASK ---\ntask two/.test(nsPrompts[0].text))
+
+    // S on "again": a new session, the task from the start
+    writeFileSync(join(runsRoot, rid, "control.json"), JSON.stringify({ action: "restart", agentId: again.id, at: 1 }))
+    const r = await done
+    assert.equal(r.status, "completed", r.error)
+    const s3 = stateOf()
+    assert.notEqual(s3.agents[again.id].sessionId, again.sessionId, "restart moved the agent to a new session")
+    assert.equal(s3.agents[again.id].restarts, 1)
+    assert.ok(s3.logs.some((l: any) => l.message === 'out:["done","done","done"]'), "the script got all three results, no null")
+    assert.equal(creates.length, 4, "one session per agent, plus the restarted one")
+    console.log("  ok: raised attempts are held; retry re-sends the task, a missing session is opened on retry, restart uses a new session")
+
+    // with the hold switched off a raised attempt still ends as null
+    process.env.ULTRACODE_HOLD_FAILED = "0"
+    try {
+      failedOnce.clear()
+      const rid2 = generateRunId()
+      const e2 = new RunEngine({ client: client as any, opencodeDir, runsRoot, mainSessionID: "ses_main", availableModels: new Set() }, rid2)
+      const r2 = await e2.run({ script: S6b })
+      assert.equal(r2.status, "completed")
+      assert.deepEqual(JSON.parse(r2.result!), [null, null, null])
+      console.log("  ok: ULTRACODE_HOLD_FAILED=0 keeps handing null")
+    } finally {
+      delete process.env.ULTRACODE_HOLD_FAILED
+    }
   }
 
   // ---- test 7: pause / resume one agent while it runs ---------------------------
